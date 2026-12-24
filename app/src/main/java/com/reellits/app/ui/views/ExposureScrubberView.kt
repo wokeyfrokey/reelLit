@@ -1,5 +1,6 @@
 package com.reellits.app.ui.views
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -9,32 +10,53 @@ import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
-import kotlin.math.roundToInt
+import android.view.animation.DecelerateInterpolator
+import kotlin.math.ln
+import kotlin.math.exp
+import kotlin.math.roundToLong
 
 /**
- * Minimalist horizontal exposure / shutter speed scrubber ruler (zero third-party libraries).
+ * Smooth log-spaced ruler with two-stage magnetic snapping to absolute stops.
  *
- * - Idle opacity: 45% so it never obstructs framing.
- * - Dragging opacity: 100% with CLOCK_TICK haptic on every discrete detent.
- * - Double-tap snaps back to defaultIndex.
+ * Pixels map linearly to log2(value) (ISO / shutter) so every full stop spans
+ * one identical physical distance; EV-style third-detent tables scroll linearly.
+ * While dragging, the value glides continuously through intermediate stops
+ * (exposure animates without stepping); within ~12% of a stop's local tick
+ * spacing the needle magnetically latches onto the exact absolute value and
+ * fires a CLOCK_TICK haptic. On finger-up a short 120 ms decelerate animation
+ * settles the ruler onto the nearest stop.
+ *
+ * The view is a dumb scrub surface: it owns the stop table + labels and emits
+ * (value, snappedStopIndex) — applying the value to the camera is the caller's
+ * job so AUTO/MANUAL handoff policy stays in MainActivity.
  */
 class ExposureScrubberView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null
 ) : View(context, attrs) {
 
-    var onIndexChanged: ((index: Int, fromUser: Boolean) -> Unit)? = null
+    /** value = continuous candidate (exact stop when snapped), stopIdx = -1 while between stops. */
+    var onValueScrub: ((value: Long, stopIdx: Int) -> Unit)? = null
+    var onScrubSettled: ((value: Long, stopIdx: Int) -> Unit)? = null
 
-    private var tickCount: Int = 13
-    private var majorEvery: Int = 3
-    private var selectedIndex: Int = 6
-    private var defaultIndex: Int = 6
-    private var tickSpacingPx: Float = 0f
+    private var stops = LongArray(0)
+    private var positions = FloatArray(0)      // cumulative px, same length as stops
+    private var useLog = true
+    private var amberIdx = -1
+    private var defaultIdx = 0
+    private var shortFor: (Long) -> String = { it.toString() }
 
-    private var dragStartX: Float = 0f
-    private var dragStartIndex: Float = 0f
-    private var isDragging: Boolean = false
-    private var floatIndex: Float = 6f
+    private var scrollPos = 0f                 // px position currently under the needle
+    private var dragStartX = 0f
+    private var dragStartScroll = 0f
+    private var isDragging = false
+    private var lastHapticIdx = -1
+    private var settleAnim: ValueAnimator? = null
+
+    private val density = resources.displayMetrics.density
+    private val perStopPx = 64f * density      // px span of one full stop (log mode)
+    private val linearDetentPx = 24f * density // detent pitch for linear (EV thirds) tables
+    private val minTickPx = 22f * density      // keeps near-equal stops (1/48 vs 1/50) usable
 
     private val minorTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0x4DFFFFFF
@@ -43,6 +65,19 @@ class ExposureScrubberView @JvmOverloads constructor(
     private val majorTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFFFFFFF.toInt()
         strokeWidth = 2.5f
+    }
+    private val amberTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFF9F0A.toInt()
+        strokeWidth = 3f
+    }
+    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x99FFFFFF.toInt()
+        textSize = 9f * density
+    }
+    private val amberLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFF9F0A.toInt()
+        textSize = 9f * density
+        isFakeBoldText = true
     }
     private val needlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFFF9F0A.toInt()
@@ -56,62 +91,164 @@ class ExposureScrubberView @JvmOverloads constructor(
 
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDoubleTap(e: MotionEvent): Boolean {
-            setSelectedIndex(defaultIndex, notify = true, haptic = true)
+            animateTo(defaultIdx, notify = true)
             return true
         }
     })
 
     init {
-        val density = resources.displayMetrics.density
-        tickSpacingPx = 18f * density
         alpha = IDLE_ALPHA
     }
 
-    fun configure(count: Int, selected: Int, defaultIdx: Int, majorStep: Int = 3) {
-        tickCount = count.coerceAtLeast(2)
-        majorEvery = majorStep.coerceAtLeast(1)
-        defaultIndex = defaultIdx.coerceIn(0, tickCount - 1)
-        selectedIndex = selected.coerceIn(0, tickCount - 1)
-        floatIndex = selectedIndex.toFloat()
+    /**
+     * Installs a stop table. [values] must be ascending. [amber] is the stop
+     * highlighted in #FF9F0A (e.g. the live 180° shutter stop); [current]
+     * centers the needle on the nearest stop.
+     */
+    fun setStops(
+        values: LongArray,
+        logSpaced: Boolean,
+        current: Long,
+        default: Long,
+        amber: Long?,
+        tickLabelFor: (Long) -> String = { it.toString() }
+    ) {
+        require(values.isNotEmpty()) { "stop table must not be empty" }
+        stops = values
+        useLog = logSpaced
+        this.shortFor = tickLabelFor
+        rebuildPositions() // must precede any position lookups (empty-array guard)
+        amberIdx = amber?.let { a -> values.indexOfFirst { it == a } } ?: -1
+        defaultIdx = nearestIndex(default)
+        scrollPos = positions[nearestIndex(current)]
+        lastHapticIdx = -1
         invalidate()
     }
 
-    fun setSelectedIndex(index: Int, notify: Boolean = false, haptic: Boolean = false) {
-        val clamped = index.coerceIn(0, tickCount - 1)
-        val changed = clamped != selectedIndex
-        selectedIndex = clamped
-        floatIndex = clamped.toFloat()
-        if (changed && haptic) {
-            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-        }
-        if (changed && notify) {
-            onIndexChanged?.invoke(clamped, true)
-        }
+    /** Re-highlight the amber stop (e.g. after an FPS change moves 180°) without recentering. */
+    fun setAmber(amber: Long?) {
+        amberIdx = amber?.let { a -> stops.indexOfFirst { it == a } } ?: -1
+        rebuildPositions()
         invalidate()
+    }
+
+    /** Move the needle to the nearest stop of [value] without notifying. */
+    fun syncTo(value: Long, animate: Boolean = false) {
+        if (stops.isEmpty()) return
+        val target = positions[nearestIndex(value)]
+        if (!animate) {
+            scrollPos = target
+            invalidate()
+            return
+        }
+        animateToPos(target, notify = false)
+    }
+
+    val currentStopValue: Long
+        get() = if (stops.isEmpty()) 0L else stops[nearestIndexFromPos(scrollPos)]
+
+    private fun rebuildPositions() {
+        if (positions.size != stops.size) positions = FloatArray(stops.size)
+        if (stops.isEmpty()) return
+        positions[0] = 0f
+        for (i in 1 until stops.size) {
+            val prev = stops[i - 1].coerceAtLeast(1L).toDouble()
+            val cur = stops[i].coerceAtLeast(1L).toDouble()
+            val stopDist = if (useLog && prev > 0.0) ln(cur / prev) / LN2 else 1.0
+            val px = (stopDist * perStopPx.toDouble()).toFloat()
+                .coerceAtLeast(if (useLog) minTickPx else linearDetentPx)
+            positions[i] = positions[i - 1] + px
+        }
+    }
+
+    private fun nearestIndex(value: Long): Int = nearestIndexFromPos(posForValue(value))
+
+    /** Maps a continuous value back into cumulative-px space under the active spacing model. */
+    private fun posForValue(value: Long): Float {
+        if (stops.isEmpty()) return 0f
+        if (value <= stops.first()) return positions.first()
+        if (value >= stops.last()) return positions.last()
+        var i = 0
+        while (i < stops.size - 1 && stops[i + 1] < value) i++
+        return if (useLog) {
+            val a = stops[i].coerceAtLeast(1L).toDouble()
+            val b = maxOf(stops[i + 1].coerceAtLeast(2L).toDouble(), a + 1.0)
+            val v = value.coerceAtLeast(1L).toDouble()
+            positions[i] + (ln(v / a) / ln(b / a)).coerceIn(0.0, 1.0).toFloat() * (positions[i + 1] - positions[i])
+        } else {
+            val a = stops[i].toDouble()
+            val b = stops[i + 1].toDouble()
+            val f = if (b > a) (value - a) / (b - a) else 0.0
+            positions[i] + f.coerceIn(0.0, 1.0).toFloat() * (positions[i + 1] - positions[i])
+        }
+    }
+
+    private fun nearestIndexFromPos(pos: Float): Int {
+        var bestIdx = 0
+        var bestDist = Float.MAX_VALUE
+        for (i in positions.indices) {
+            val d = kotlin.math.abs(positions[i] - pos)
+            if (d < bestDist) {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    /** Continuous (unsnapped) value for [pos] under the current spacing model. */
+    private fun valueAtPos(pos: Float): Long {
+        if (stops.isEmpty()) return 0L
+        if (pos <= positions.first()) return stops.first()
+        if (pos >= positions.last()) return stops.last()
+        var i = 0
+        while (i < positions.size - 1 && positions[i + 1] < pos) i++
+        val span = (positions[i + 1] - positions[i]).coerceAtLeast(1f)
+        val f = ((pos - positions[i]) / span).coerceIn(0f, 1f)
+        return if (useLog) {
+            val a = ln(stops[i].coerceAtLeast(1L).toDouble())
+            val b = ln(stops[i + 1].coerceAtLeast(1L).toDouble())
+            exp(a + (b - a) * f).roundToLong().coerceIn(stops[i], stops[i + 1])
+        } else {
+            (stops[i] + ((stops[i + 1] - stops[i]) * f)).roundToLong()
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
         val cx = width * 0.5f
-        val midY = height * 0.58f
-        val minorH = height * 0.24f
-        val majorH = height * 0.42f
+        val midY = height * 0.46f
 
-        // Subtle baseline
         canvas.drawLine(0f, midY, width.toFloat(), midY, baselinePaint)
 
-        // Draw scrolling vertical ticks centered around floatIndex
-        for (i in 0 until tickCount) {
-            val x = cx + (i - floatIndex) * tickSpacingPx
-            if (x < -tickSpacingPx || x > width + tickSpacingPx) continue
-            val isMajor = (i - defaultIndex) % majorEvery == 0
-            val halfH = if (isMajor) majorH * 0.5f else minorH * 0.5f
-            canvas.drawLine(x, midY - halfH, x, midY + halfH, if (isMajor) majorTickPaint else minorTickPaint)
+        var lastLabelRight = -Float.MAX_VALUE
+        for (i in stops.indices) {
+            val x = cx + (positions[i] - scrollPos)
+            if (x < -minTickPx || x > width + minTickPx) continue
+            val isAmber = i == amberIdx
+            val major = isAmber || !useLog || i % 3 == 0 || i == nearestIndexFromPos(scrollPos)
+            val halfH = if (major) height * 0.21f else height * 0.13f
+            canvas.drawLine(
+                x, midY - height * 0.10f - halfH, x, midY - height * 0.10f,
+                when {
+                    isAmber -> amberTickPaint
+                    major -> majorTickPaint
+                    else -> minorTickPaint
+                }
+            )
+            // Tiny absolute-value labels under the baseline; collision-skipping so
+            // tight tables (1/48 vs 1/50, 64 vs 80) never overprint each other.
+            val label = shortFor(stops[i])
+            val lw = labelPaint.measureText(label)
+            if (x - lw / 2f > lastLabelRight + 4f * density) {
+                canvas.drawText(label, x - lw / 2f, midY + height * 0.34f, if (isAmber) amberLabelPaint else labelPaint)
+                lastLabelRight = x + lw / 2f
+            }
         }
 
-        // Fixed amber center needle + triangle
-        val triHalf = 6f * resources.displayMetrics.density
-        val triTop = 2f * resources.displayMetrics.density
-        val triBot = triTop + 7f * resources.displayMetrics.density
+        // Fixed amber needle triangle + stem
+        val triHalf = 6f * density
+        val triTop = 2f * density
+        val triBot = triTop + 7f * density
         trianglePath.reset()
         trianglePath.moveTo(cx - triHalf, triTop)
         trianglePath.lineTo(cx + triHalf, triTop)
@@ -126,32 +263,26 @@ class ExposureScrubberView @JvmOverloads constructor(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
+                settleAnim?.cancel()
                 isDragging = true
                 dragStartX = event.x
-                dragStartIndex = floatIndex
+                dragStartScroll = scrollPos
                 animate().alpha(1f).setDuration(90L).start()
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if (isDragging) {
-                    val deltaPx = dragStartX - event.x
-                    val nextFloat = (dragStartIndex + deltaPx / tickSpacingPx)
-                        .coerceIn(0f, (tickCount - 1).toFloat())
-                    floatIndex = nextFloat
-                    val snapped = nextFloat.roundToInt().coerceIn(0, tickCount - 1)
-                    if (snapped != selectedIndex) {
-                        selectedIndex = snapped
-                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        onIndexChanged?.invoke(snapped, true)
-                    }
+                if (isDragging && stops.isNotEmpty()) {
+                    val max = positions.last()
+                    scrollPos = (dragStartScroll + (dragStartX - event.x)).coerceIn(0f, max)
+                    applyDragValue()
                     invalidate()
                 }
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 isDragging = false
-                floatIndex = selectedIndex.toFloat()
-                invalidate()
+                val idx = nearestIndexFromPos(scrollPos)
+                animateTo(idx, notify = true)
                 animate().alpha(IDLE_ALPHA).setDuration(260L).start()
                 return true
             }
@@ -159,7 +290,82 @@ class ExposureScrubberView @JvmOverloads constructor(
         return super.onTouchEvent(event)
     }
 
+    /** Two-stage snap stage 1: magnetic pull to exact stops within ~12% local spacing. */
+    private fun applyDragValue() {
+        val pos = scrollPos
+        val idx = nearestIndexFromPos(pos)
+        val localSpacing = if (stops.size > 1) {
+            val left = if (idx > 0) positions[idx] - positions[idx - 1] else positions[1] - positions[0]
+            val right = if (idx < positions.size - 1) positions[idx + 1] - positions[idx] else left
+            minOf(left, right)
+        } else perStopPx
+        val extraStrong = if (idx == defaultIdx) 2f else 1f
+        val threshold = (localSpacing * 0.12f * extraStrong).coerceAtMost(18f * density)
+        val dist = kotlin.math.abs(positions[idx] - pos)
+        if (dist <= threshold) {
+            if (idx != lastHapticIdx) {
+                lastHapticIdx = idx
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
+            onValueScrub?.invoke(stops[idx], idx)
+        } else {
+            lastHapticIdx = -1
+            onValueScrub?.invoke(valueAtPos(pos), -1)
+        }
+    }
+
+    /** Two-stage snap stage 2: 120 ms decelerate settle onto the nearest stop. */
+    private fun animateTo(idx: Int, notify: Boolean) {
+        val target = positions.getOrElse(idx) { return }
+        val value = stops.getOrElse(idx) { return }
+        animateToPos(target, notify, value, idx)
+    }
+
+    private fun animateToPos(target: Float, notify: Boolean, finalValue: Long = -1L, stopIdx: Int = -1) {
+        settleAnim?.cancel()
+        val from = scrollPos
+        if (kotlin.math.abs(from - target) < 0.5f) {
+            scrollPos = target
+            invalidate()
+            if (notify && finalValue >= 0L) onScrubSettled?.invoke(finalValue, stopIdx)
+            return
+        }
+        settleAnim = ValueAnimator.ofFloat(from, target).apply {
+            duration = 120L
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener {
+                scrollPos = it.animatedValue as Float
+                invalidate()
+            }
+            // A cancelled settle (new drag interrupting) must NOT overwrite the
+            // fresh scrollPos nor fire a stale onScrubSettled value.
+            var cancelled = false
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: android.animation.Animator) {
+                    cancelled = true
+                }
+
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (cancelled) return
+                    scrollPos = target
+                    invalidate()
+                    if (notify && finalValue >= 0L) {
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onScrubSettled?.invoke(finalValue, stopIdx)
+                    }
+                }
+            })
+            start()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        settleAnim?.cancel()
+        super.onDetachedFromWindow()
+    }
+
     companion object {
         private const val IDLE_ALPHA = 0.45f
+        private const val LN2 = 0.6931471805599453
     }
 }

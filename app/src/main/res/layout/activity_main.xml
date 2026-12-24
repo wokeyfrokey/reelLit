@@ -435,37 +435,65 @@
         <com.reellits.app.ui.views.ExposureScrubberView
             android:id="@+id/exposureScrubber"
             android:layout_width="match_parent"
-            android:layout_height="34dp"
+            android:layout_height="52dp"
             android:layout_marginTop="2dp" />
 
+        <!-- 4-pill Exposure Strip: AUTO master + explicit EV / ISO / SS.
+             All pills keep >=44dp touch targets (text visually ~30dp tall). -->
         <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
+            android:layout_marginTop="2dp"
             android:gravity="center"
             android:orientation="horizontal">
 
             <TextView
-                android:id="@+id/pillModeEv"
+                android:id="@+id/pillAuto"
                 style="@style/ReelLits.CapsulePill"
                 android:layout_width="wrap_content"
-                android:layout_height="30dp"
+                android:minWidth="66dp"
+                android:layout_height="44dp"
                 android:background="@drawable/bg_capsule_pill"
-                android:minWidth="76dp"
-                android:text="EV 0.0"
-                android:textColor="@color/accent_primary"
-                android:textSize="11sp" />
+                android:text="AUTO"
+                android:textSize="12sp" />
 
             <TextView
-                android:id="@+id/pillModeShutter"
+                android:id="@+id/pillEv"
                 style="@style/ReelLits.CapsulePill"
                 android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginStart="8dp"
+                android:minWidth="82dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="6dp"
                 android:background="@drawable/bg_capsule_pill"
-                android:minWidth="104dp"
-                android:text="SS 1/48s · 180°"
-                android:textSize="11sp" />
+                android:fontFeatureSettings="tnum"
+                android:text="EV +0.0"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/pillIso"
+                style="@style/ReelLits.CapsulePill"
+                android:layout_width="wrap_content"
+                android:minWidth="80dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_capsule_pill"
+                android:fontFeatureSettings="tnum"
+                android:text="ISO 100"
+                android:textColor="@color/pill_muted"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/pillSs"
+                style="@style/ReelLits.CapsulePill"
+                android:layout_width="wrap_content"
+                android:minWidth="78dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_capsule_pill"
+                android:fontFeatureSettings="tnum"
+                android:text="1/48s"
+                android:textColor="@color/pill_muted"
+                android:textSize="12sp" />
         </LinearLayout>
     </LinearLayout>
 

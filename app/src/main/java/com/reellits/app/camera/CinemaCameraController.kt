@@ -49,7 +49,7 @@ class CinemaCameraController(
     data class Config(
         val targetFps: Int = 24,
         val use4k: Boolean = false,
-        val shutter180Lock: Boolean = true,
+        val shutter180Lock: Boolean = false,
         val manualIso: Int? = null,
         val manualShutterNs: Long? = null,
         val evCompSteps: Int = 0
@@ -120,7 +120,16 @@ class CinemaCameraController(
     fun getEvRange(): Range<Int> = evRange
     fun getEvStepSize(): Float = evStepSize
     fun getIsoRange(): Range<Int> = isoRange
+    fun getExposureRange(): Range<Long> = exposureRange
     fun isAeAfLocked(): Boolean = aeAfLocked
+
+    /**
+     * Live AE telemetry caches (continuously refreshed from TotalCaptureResult
+     * while CONTROL_AE_MODE_ON). Manual entry seeds the untouched parameter
+     * from these so AUTO -> ISO/SS handoff is bumpless (no exposure flash).
+     */
+    fun cachedAutoIso(): Int = lastReportedIso
+    fun cachedAutoExposureNs(): Long = lastReportedShutterNs
 
     fun start(texture: SurfaceTexture, initialConfig: Config = config) {
         stop()

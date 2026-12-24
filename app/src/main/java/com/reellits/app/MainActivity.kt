@@ -58,7 +58,7 @@ import kotlin.math.roundToInt
 class MainActivity : AppCompatActivity() {
 
     private enum class DockState { CAMERA, PRESET_EDITOR }
-    private enum class ScrubberMode { EV, SHUTTER }
+    private enum class ScrubberMode { EV, ISO, SS }
 
     private enum class EditorTab(val label: String) {
         LUT("LUT"),
@@ -72,8 +72,6 @@ class MainActivity : AppCompatActivity() {
         CALIB("Calib"),
         MOTION("Motion")
     }
-
-    private data class ShutterStop(val label: String, val denom: Int?) // null denom = special (AUTO or 180°)
 
     private lateinit var b: ActivityMainBinding
     private lateinit var templateStore: TemplateStore
@@ -93,8 +91,8 @@ class MainActivity : AppCompatActivity() {
     private var activeGradeWheel = 0 // 0=Shadows, 1=Midtones, 2=Highlights, 3=Global
 
     private var scrubberMode = ScrubberMode.EV
-    private var selectedShutterIdx = 1 // 180° default
-    private var selectedIsoIdx = 2     // ISO 200 default
+    private val pillTapTimes = LongArray(4) // double-tap detectors: 0=AUTO 1=EV 2=ISO 3=SS
+    private var autoPillManual: Boolean? = null
     private var lastLiveIso = 100
     private var lastLiveShutterNs = 1_000_000_000L / 48L
 
@@ -259,6 +257,9 @@ class MainActivity : AppCompatActivity() {
                     rebuildLensCapsule()
                     updateFormatPill()
                     rebuildFormatPopover()
+                    // Real HAL ranges are known now: rebuild the stop tables
+                    // so they are clamped to this sensor's true capabilities.
+                    configureScrubberForMode()
                 }
             }
 
@@ -556,132 +557,276 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupScrubber() {
-        b.pillModeEv.setOnClickListener { view ->
-            haptic(view)
-            scrubberMode = ScrubberMode.EV
-            configureScrubberForMode()
+        b.pillAuto.setOnClickListener {
+            pillTap(0, it, single = { enterFullAuto() }, double = { enterFullAuto() })
         }
-        b.pillModeShutter.setOnClickListener { view ->
-            haptic(view)
-            scrubberMode = ScrubberMode.SHUTTER
-            configureScrubberForMode()
+        b.pillEv.setOnClickListener {
+            pillTap(1, it,
+                single = { selectMode(ScrubberMode.EV) },
+                double = {
+                    // Double-tap snaps EV straight back to 0.0.
+                    cameraController.updateConfig { it.copy(evCompSteps = 0) }
+                    configureScrubberForMode()
+                })
+        }
+        b.pillIso.setOnClickListener {
+            pillTap(2, it,
+                single = { selectMode(ScrubberMode.ISO) },
+                double = {
+                    selectMode(ScrubberMode.ISO)
+                    setManualIso(100)
+                })
+        }
+        b.pillSs.setOnClickListener {
+            pillTap(3, it,
+                single = { selectMode(ScrubberMode.SS) },
+                double = {
+                    selectMode(ScrubberMode.SS)
+                    // Double-tap snaps directly onto the 180-degree shutter
+                    // angle (1 / (2 x fps)) for the active frame rate.
+                    setManualShutter(1_000_000_000L / (2L * cameraController.currentConfig().targetFps))
+                })
         }
 
-        b.exposureScrubber.onIndexChanged = { idx, fromUser ->
-            if (fromUser) {
-                if (scrubberMode == ScrubberMode.EV) {
-                    if (isManualExposureActive()) {
-                        selectedIsoIdx = idx.coerceIn(ISO_STOPS.indices)
-                        val iso = ISO_STOPS[selectedIsoIdx]
-                        cameraController.updateConfig { it.copy(manualIso = iso) }
-                    } else {
-                        val evRange = cameraController.getEvRange()
-                        val step = evRange.lower + idx
-                        cameraController.updateConfig { it.copy(evCompSteps = step) }
-                    }
-                } else {
-                    selectedShutterIdx = idx.coerceIn(SHUTTER_STOPS.indices)
-                    val stop = SHUTTER_STOPS[selectedShutterIdx]
-                    when (stop.label) {
-                        "AUTO" -> cameraController.updateConfig {
-                            it.copy(shutter180Lock = false, manualShutterNs = null, manualIso = null)
-                        }
-                        "180°" -> cameraController.updateConfig {
-                            it.copy(shutter180Lock = true, manualShutterNs = null)
-                        }
-                        else -> {
-                            val denom = stop.denom ?: 48
-                            val expNs = 1_000_000_000L / denom.toLong()
-                            cameraController.updateConfig {
-                                it.copy(shutter180Lock = false, manualShutterNs = expNs)
-                            }
-                        }
-                    }
-                }
-                updateScrubberReadout()
-            }
-        }
+        b.exposureScrubber.onValueScrub = { value, _ -> applyScrubValue(value) }
+        b.exposureScrubber.onScrubSettled = { value, _ -> applyScrubValue(value) }
 
         configureScrubberForMode()
     }
 
+    /** Single-tap acts instantly; a second tap inside the slop layers the double-tap snap on top. */
+    private fun pillTap(index: Int, view: View, single: () -> Unit, double: () -> Unit) {
+        haptic(view)
+        val now = android.os.SystemClock.elapsedRealtime()
+        val prev = pillTapTimes[index]
+        if (prev != 0L && now - prev < DOUBLE_TAP_SLOP_MS) {
+            pillTapTimes[index] = 0L
+            double()
+        } else {
+            pillTapTimes[index] = now
+            single()
+        }
+    }
+
+    private fun enterFullAuto() {
+        cameraController.updateConfig {
+            it.copy(shutter180Lock = false, manualIso = null, manualShutterNs = null)
+        }
+        scrubberMode = ScrubberMode.EV
+        configureScrubberForMode()
+    }
+
+    private fun selectMode(mode: ScrubberMode) {
+        if (mode == ScrubberMode.EV) {
+            if (isManualExposureActive()) {
+                // EV is never dead: tapping it from any manual state restores
+                // full Auto Exposure with the ruler mapped to compensation.
+                enterFullAuto()
+            } else {
+                scrubberMode = ScrubberMode.EV
+                configureScrubberForMode()
+            }
+            return
+        }
+        if (mode != scrubberMode && !isManualExposureActive()) {
+            // Bumpless AUTO -> manual handoff: seed BOTH manual fields from
+            // live AE telemetry before AE is switched off, so the frame never
+            // flashes while the untouched parameter gets re-pinned.
+            cameraController.updateConfig {
+                it.copy(
+                    shutter180Lock = false,
+                    manualIso = lastLiveIso,
+                    manualShutterNs = lastLiveShutterNs
+                )
+            }
+        }
+        scrubberMode = mode
+        configureScrubberForMode()
+    }
+
+    private fun setManualIso(iso: Int) {
+        cameraController.updateConfig {
+            it.copy(
+                shutter180Lock = false,
+                manualIso = iso,
+                manualShutterNs = it.manualShutterNs ?: lastLiveShutterNs
+            )
+        }
+        b.exposureScrubber.syncTo(iso.toLong())
+        updateScrubberReadout()
+    }
+
+    private fun setManualShutter(expNs: Long) {
+        cameraController.updateConfig {
+            it.copy(
+                shutter180Lock = false,
+                manualIso = it.manualIso ?: lastLiveIso,
+                manualShutterNs = expNs
+            )
+        }
+        b.exposureScrubber.syncTo(shutterDenom(expNs))
+        updateScrubberReadout()
+    }
+
+    /** Live ruler application: the magnetic snap stage fires this per drag frame. */
+    private fun applyScrubValue(value: Long) {
+        when (scrubberMode) {
+            ScrubberMode.EV -> {
+                val range = cameraController.getEvRange()
+                cameraController.updateConfig {
+                    it.copy(evCompSteps = value.toInt().coerceIn(range.lower, range.upper))
+                }
+            }
+            ScrubberMode.ISO -> {
+                cameraController.updateConfig {
+                    it.copy(
+                        shutter180Lock = false,
+                        manualIso = value.coerceAtLeast(1L).toInt(),
+                        manualShutterNs = it.manualShutterNs ?: lastLiveShutterNs
+                    )
+                }
+            }
+            ScrubberMode.SS -> {
+                val expNs = (1_000_000_000L / value.coerceAtLeast(1L)).coerceAtLeast(1L)
+                cameraController.updateConfig {
+                    it.copy(
+                        shutter180Lock = false,
+                        manualIso = it.manualIso ?: lastLiveIso,
+                        manualShutterNs = expNs
+                    )
+                }
+            }
+        }
+        updateScrubberReadout()
+    }
+
     private fun isManualExposureActive(): Boolean {
         val cfg = cameraController.currentConfig()
-        return cfg.shutter180Lock || cfg.manualShutterNs != null
+        return cfg.shutter180Lock || cfg.manualShutterNs != null || cfg.manualIso != null
     }
 
     private fun configureScrubberForMode() {
-        val isEv = scrubberMode == ScrubberMode.EV
-        b.pillModeEv.setTextColor(if (isEv) AMBER else WHITE)
-        b.pillModeShutter.setTextColor(if (!isEv) AMBER else WHITE)
-
-        if (isEv) {
-            if (isManualExposureActive()) {
-                b.exposureScrubber.configure(
-                    count = ISO_STOPS.size,
-                    selected = selectedIsoIdx,
-                    defaultIdx = 2,
-                    majorStep = 2
-                )
-            } else {
+        val cfg = cameraController.currentConfig()
+        when (scrubberMode) {
+            ScrubberMode.EV -> {
                 val range = cameraController.getEvRange()
-                val count = (range.upper - range.lower + 1).coerceAtLeast(3)
-                val defaultIdx = (0 - range.lower).coerceIn(0, count - 1)
-                val curIdx = (cameraController.currentConfig().evCompSteps - range.lower).coerceIn(0, count - 1)
-                b.exposureScrubber.configure(
-                    count = count,
-                    selected = curIdx,
-                    defaultIdx = defaultIdx,
-                    majorStep = 3
+                val step = cameraController.getEvStepSize().coerceAtLeast(0.1f)
+                // Absolute third-stop table (-2.0..+2.0), clamped to the HAL EV range.
+                val cap = (2f / step).roundToInt().coerceAtLeast(1)
+                val lo = maxOf(range.lower, -cap)
+                val hi = minOf(range.upper, cap)
+                b.exposureScrubber.setStops(
+                    values = LongArray(hi - lo + 1) { (lo + it).toLong() },
+                    logSpaced = false,
+                    current = cfg.evCompSteps.coerceIn(lo, hi).toLong(),
+                    default = 0L,
+                    amber = null,
+                    tickLabelFor = { evTickLabel(it, step) }
                 )
             }
-        } else {
-            b.exposureScrubber.configure(
-                count = SHUTTER_STOPS.size,
-                selected = selectedShutterIdx,
-                defaultIdx = 1, // 180°
-                majorStep = 2
-            )
+            ScrubberMode.ISO -> {
+                val isoRange = cameraController.getIsoRange()
+                val table = ISO_STOPS
+                    .filter { it in isoRange.lower..isoRange.upper }
+                    .ifEmpty { listOf(100, 200, 400) }
+                b.exposureScrubber.setStops(
+                    values = table.map { it.toLong() }.toLongArray(),
+                    logSpaced = true,
+                    current = (cfg.manualIso ?: lastLiveIso).toLong(),
+                    default = 100L,
+                    amber = cfg.manualIso?.toLong(),
+                    tickLabelFor = { it.toString() }
+                )
+            }
+            ScrubberMode.SS -> {
+                val expRange = cameraController.getExposureRange()
+                // 1/24 .. 1/2000 absolute stops, filtered by SENSOR_INFO_EXPOSURE_TIME_RANGE.
+                val table = SHUTTER_DENOMS
+                    .filter {
+                        val ns = 1_000_000_000L / it
+                        ns in expRange.lower..expRange.upper
+                    }
+                    .ifEmpty { listOf(48L, 60L, 120L) }
+                b.exposureScrubber.setStops(
+                    values = table.toLongArray(),
+                    logSpaced = true,
+                    current = shutterDenom(currentShutterNs(cfg)),
+                    default = 2L * cfg.targetFps,
+                    amber = 2L * cfg.targetFps,
+                    tickLabelFor = { it.toString() }
+                )
+            }
         }
+        styleExposurePills()
         updateScrubberReadout()
+    }
+
+    private fun currentShutterNs(cfg: CinemaCameraController.Config): Long =
+        cfg.manualShutterNs
+            ?: if (cfg.shutter180Lock) 1_000_000_000L / (2L * cfg.targetFps) else lastLiveShutterNs
+
+    private fun shutterDenom(expNs: Long): Long =
+        (1_000_000_000L / expNs.coerceAtLeast(1L)).coerceAtLeast(1L)
+
+    private fun evTickLabel(steps: Long, step: Float): String {
+        val v = steps * step
+        return when {
+            kotlin.math.abs(v) < 0.05f -> "0"
+            kotlin.math.abs(v - kotlin.math.round(v)) < 0.05f -> kotlin.math.round(v).toInt().toString()
+            v > 0 -> String.format(Locale.US, "+%.1f", v)
+            else -> String.format(Locale.US, "%.1f", v)
+        }
+    }
+
+    private fun styleExposurePills() {
+        val manual = isManualExposureActive()
+        if (autoPillManual != manual) {
+            autoPillManual = manual
+            // AUTO master pill: solid amber in AE, dimmed graphite + muted text in manual.
+            b.pillAuto.background = GradientDrawable().apply {
+                cornerRadius = dp(22).toFloat()
+                setColor(if (manual) SURFACE else AMBER)
+            }
+            b.pillAuto.setTextColor(if (manual) PILL_MUTED else Color.BLACK)
+        }
+        b.pillEv.setTextColor(if (scrubberMode == ScrubberMode.EV) AMBER else WHITE)
+        b.pillIso.setTextColor(
+            when {
+                scrubberMode == ScrubberMode.ISO -> AMBER
+                manual -> WHITE
+                else -> PILL_MUTED // live metered ISO, visible but not selected
+            }
+        )
+        b.pillSs.setTextColor(
+            when {
+                scrubberMode == ScrubberMode.SS -> AMBER
+                manual -> WHITE
+                else -> PILL_MUTED
+            }
+        )
     }
 
     private fun updateScrubberReadout() {
         val cfg = cameraController.currentConfig()
         val evVal = cfg.evCompSteps * cameraController.getEvStepSize()
-        val evLabel = if (evVal > 0.01f) String.format(Locale.US, "EV +%.1f", evVal)
-        else if (evVal < -0.01f) String.format(Locale.US, "EV %.1f", evVal)
-        else "EV 0.0"
+        val evLabel = String.format(Locale.US, "EV %+.1f", evVal)
+        val isoLabel = "ISO ${cfg.manualIso ?: lastLiveIso}"
+        val ssLabel = "1/${shutterDenom(currentShutterNs(cfg))}s"
 
-        val stop = SHUTTER_STOPS.getOrNull(selectedShutterIdx) ?: SHUTTER_STOPS[1]
-        val ssLabel = when (stop.label) {
-            "AUTO" -> {
-                val denom = (1_000_000_000.0 / lastLiveShutterNs.coerceAtLeast(1L)).roundToInt().coerceAtLeast(1)
-                "SS 1/${denom}s · AUTO"
-            }
-            "180°" -> "SS 1/${cfg.targetFps * 2}s · 180°"
-            else -> "SS ${stop.label}s"
+        b.pillEv.text = evLabel
+        b.pillIso.text = isoLabel
+        b.pillSs.text = ssLabel
+        b.scrubberReadout.text = when (scrubberMode) {
+            ScrubberMode.EV -> evLabel
+            ScrubberMode.ISO -> isoLabel
+            ScrubberMode.SS -> ssLabel
         }
-
-        b.pillModeEv.text = if (isManualExposureActive()) {
-            "ISO ${cfg.manualIso ?: lastLiveIso}"
-        } else {
-            evLabel
+        b.scrubberReadout.setTextColor(AMBER)
+        if (scrubberMode == ScrubberMode.SS) {
+            // Keep the 180-degree marker glued to the FPS the user picks.
+            b.exposureScrubber.setAmber(2L * cfg.targetFps)
         }
-        b.pillModeShutter.text = ssLabel
-
-        if (scrubberMode == ScrubberMode.EV) {
-            if (isManualExposureActive()) {
-                b.scrubberReadout.text = "ISO ${cfg.manualIso ?: lastLiveIso}"
-                b.scrubberReadout.setTextColor(AMBER)
-            } else {
-                b.scrubberReadout.text = evLabel
-                b.scrubberReadout.setTextColor(if (cfg.evCompSteps != 0) AMBER else WHITE)
-            }
-        } else {
-            b.scrubberReadout.text = ssLabel
-            b.scrubberReadout.setTextColor(if (stop.label != "AUTO") AMBER else WHITE)
-        }
+        styleExposurePills()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -1707,21 +1852,18 @@ class MainActivity : AppCompatActivity() {
         private const val RECORD_RED = 0xFFFF3B30.toInt()
         private const val WHITE = 0xFFFFFFFF.toInt()
         private const val SECONDARY = 0xFFA1A1A6.toInt()
+        private const val SURFACE = 0xFF1C1C1E.toInt()
+        private const val PILL_MUTED = 0xFF8E8E93.toInt()
+        private const val DOUBLE_TAP_SLOP_MS = 340L
 
-        private val SHUTTER_STOPS = listOf(
-            ShutterStop("AUTO", null),
-            ShutterStop("180°", null),
-            ShutterStop("1/24", 24),
-            ShutterStop("1/48", 48),
-            ShutterStop("1/50", 50),
-            ShutterStop("1/60", 60),
-            ShutterStop("1/100", 100),
-            ShutterStop("1/120", 120),
-            ShutterStop("1/250", 250),
-            ShutterStop("1/500", 500),
-            ShutterStop("1/1000", 1000)
+        // Absolute shutter denominators (1/N s); the 180-degree stop is
+        // re-highlighted dynamically per FPS and the table is filtered by
+        // SENSOR_INFO_EXPOSURE_TIME_RANGE at configuration time.
+        private val SHUTTER_DENOMS = listOf(24L, 30L, 48L, 50L, 60L, 100L, 120L, 250L, 500L, 1000L, 2000L)
+
+        private val ISO_STOPS = listOf(
+            50, 64, 80, 100, 125, 160, 200, 250, 320, 400,
+            500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 6400
         )
-
-        private val ISO_STOPS = listOf(50, 100, 200, 400, 800, 1600, 3200)
     }
 }

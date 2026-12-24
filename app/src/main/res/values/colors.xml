@@ -10,5 +10,6 @@
     <color name="accent_record">#FFFF3B30</color>
     <color name="text_primary">#FFFFFFFF</color>
     <color name="text_secondary">#FFA1A1A6</color>
+    <color name="pill_muted">#FF8E8E93</color>
     <color name="track_inactive">#33FFFFFF</color>
 </resources>
