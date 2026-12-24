@@ -36,12 +36,12 @@ enum class LightLeakTone(val label: String) {
 
 enum class HslBand(val label: String, val centerHueDeg: Float) {
     RED("Red", 0f),
-    ORANGE("Orange", 30f),
-    YELLOW("Yellow", 60f),
-    GREEN("Green", 120f),
+    ORANGE("Orange", 45f),
+    YELLOW("Yellow", 90f),
+    GREEN("Green", 135f),
     AQUA("Aqua", 180f),
-    BLUE("Blue", 240f),
-    PURPLE("Purple", 275f),
+    BLUE("Blue", 225f),
+    PURPLE("Purple", 270f),
     MAGENTA("Magenta", 315f)
 }
 

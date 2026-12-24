@@ -1280,8 +1280,7 @@ vec2 applySuper8ReelMotion(vec2 uv, out float frameLineMask) {
     vec2 centered = uv - 0.5;
     centered = mat2(c, -s, s, c) * centered;
 
-    float overscan = 1.0 + uFrameOffsetJitter * 0.018;
-    vec2 outUv = centered / overscan + 0.5 + vec2(jx, jy);
+    vec2 outUv = centered + 0.5 + vec2(jx, jy);
 
     // 4. Vertical Frame-Line Slip (intermittent claw slip revealing dark inter-frame bar)
     if (uFrameLineSlip > 0.001) {
@@ -1360,8 +1359,8 @@ void main() {
     }
 
     // 1. UV Transform & Overscan (BEFORE all texture sampling)
-    // Stage-0 motion overscan includes the 8mm jitter term (phosLit-shared spec).
-    float overscan = 1.0 + (uGateWeave + uImperfectionShake + uFrameOffsetJitter) * 0.015;
+    // Stage-0 motion overscan includes rolling shake and 8mm jitter so no motion slider streaks edges.
+    float overscan = 1.0 + (uGateWeave + uImperfectionShake + uRollingShake + uFrameOffsetJitter) * 0.015;
     vec2 uv = (vUv - 0.5) / overscan + 0.5;
 
     // Gate weave: low-frequency organic X/Y micro-drift <= 0.004 UV
@@ -1394,7 +1393,7 @@ void main() {
     // uLensSoftness <= 0.001 is a bit-exact no-op (zero extra taps).
     vec3 col = sampleCam(uv);
     if (uLensSoftness > 0.001) {
-        vec2 stepUv = vec2(1.0 / 1920.0, 1.0 / 1080.0) * mix(1.0, 3.5, uLensSoftness);
+        vec2 stepUv = uTexelSize * mix(1.0, 3.5, uLensSoftness);
         vec3 soft = col * 0.2
             + sampleCam(uv + vec2(stepUv.x, 0.0)) * 0.125
             + sampleCam(uv - vec2(stepUv.x, 0.0)) * 0.125
@@ -1557,10 +1556,18 @@ void main() {
         clamp(hslMx * (1.0 + valAdd), 0.0, 1.0)
     ));
 
-    // Calibration RGB shifts
+    // Calibration RGB shifts (hue crosstalk + per-primary saturation; phosLit has no
+    // calibration stage, so zero values are a bit-exact no-op for 1:1 parity)
     col.g += col.r * uCalib[0] * 0.15;
     col.r += col.b * uCalib[2] * 0.12;
     col.b += col.g * uCalib[4] * 0.12;
+    if (abs(uCalib[1]) > 0.001 || abs(uCalib[3]) > 0.001 || abs(uCalib[5]) > 0.001) {
+        float calLuma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+        col.r = calLuma + (col.r - calLuma) * clamp(1.0 + uCalib[1], 0.0, 2.0);
+        col.g = calLuma + (col.g - calLuma) * clamp(1.0 + uCalib[3], 0.0, 2.0);
+        col.b = calLuma + (col.b - calLuma) * clamp(1.0 + uCalib[5], 0.0, 2.0);
+        col = clamp(col, 0.0, 1.0);
+    }
 
     // Split Toning / Color Grading (Shadows, Midtones, Highlights, Global)
     float balL = clamp(dot(col, vec3(0.2126, 0.7152, 0.0722)) + uSplitBalance * 0.35, 0.0, 1.0);
