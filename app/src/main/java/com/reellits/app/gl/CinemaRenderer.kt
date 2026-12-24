@@ -137,6 +137,9 @@ class CinemaRenderer(
     private var uImperfectionShake = -1
     private var uRollingShake = -1
     private var uFlicker = -1
+    private var uReelFps = -1
+    private var uFrameOffsetJitter = -1
+    private var uFrameLineSlip = -1
     private var uShowZebra = -1
     private var uBeforeAfter = -1
     private var uCompareSplitX = -1
@@ -167,6 +170,8 @@ class CinemaRenderer(
     private val beforeAfterFlag = AtomicBoolean(false)
     private val compareSplitXRef = AtomicReference(-1f)
     private val recordingActive = AtomicBoolean(false)
+    @Volatile private var activeFps: Float = 24f
+    private var lastTexUpdateNs: Long = 0L
     private var firstVideoPtsNs: Long = -1L
     private var lastVideoPtsNs: Long = -1L
     private val startTimeMs = SystemClock.elapsedRealtime()
@@ -259,6 +264,10 @@ class CinemaRenderer(
     /** Viewfinder-only split wipe X in [0, 1]; pass negative value to disable. */
     fun setCompareSplitX(splitX: Float) {
         compareSplitXRef.set(splitX)
+    }
+
+    fun setTargetFps(fps: Int) {
+        activeFps = fps.coerceIn(12, 60).toFloat()
     }
 
     private fun initEgl(surface: Surface) {
@@ -412,6 +421,9 @@ class CinemaRenderer(
         uImperfectionShake = GLES30.glGetUniformLocation(compositeProgram, "uImperfectionShake")
         uRollingShake = GLES30.glGetUniformLocation(compositeProgram, "uRollingShake")
         uFlicker = GLES30.glGetUniformLocation(compositeProgram, "uFlicker")
+        uReelFps = GLES30.glGetUniformLocation(compositeProgram, "uReelFps")
+        uFrameOffsetJitter = GLES30.glGetUniformLocation(compositeProgram, "uFrameOffsetJitter")
+        uFrameLineSlip = GLES30.glGetUniformLocation(compositeProgram, "uFrameLineSlip")
         uShowZebra = GLES30.glGetUniformLocation(compositeProgram, "uShowZebra")
         uBeforeAfter = GLES30.glGetUniformLocation(compositeProgram, "uBeforeAfter")
         uCompareSplitX = GLES30.glGetUniformLocation(compositeProgram, "uCompareSplitX")
@@ -421,12 +433,16 @@ class CinemaRenderer(
         val st = surfaceTexture ?: return
         if (eglDisplay == EGL14.EGL_NO_DISPLAY || viewfinderEglSurface == EGL14.EGL_NO_SURFACE) return
 
-        st.updateTexImage()
-        st.getTransformMatrix(stMatrix)
+        val params = paramsRef.get()
+        val nowNs = SystemClock.elapsedRealtimeNanos()
+        val cadenceFps = params.reelCadence.fps
+        if (cadenceFps <= 0f || lastTexUpdateNs == 0L || (nowNs - lastTexUpdateNs) >= (1_000_000_000f / cadenceFps).toLong()) {
+            st.updateTexImage()
+            st.getTransformMatrix(stMatrix)
+            lastTexUpdateNs = nowNs
+        }
         val frameTs = st.timestamp
         val timeSec = (SystemClock.elapsedRealtime() - startTimeMs) * 0.001f
-
-        val params = paramsRef.get()
         pendingLut.getAndSet(null)?.let { uploadLutTexture(it) }
         uploadCurveTextureIfDirty(params)
 
@@ -631,6 +647,10 @@ class CinemaRenderer(
         GLES30.glUniform1f(uImperfectionShake, params.imperfectionShake)
         GLES30.glUniform1f(uRollingShake, params.rollingShake)
         GLES30.glUniform1f(uFlicker, params.flicker)
+        val effectiveReelFps = if (params.reelCadence.fps > 0f) params.reelCadence.fps else activeFps
+        GLES30.glUniform1f(uReelFps, effectiveReelFps)
+        GLES30.glUniform1f(uFrameOffsetJitter, params.frameOffsetJitter)
+        GLES30.glUniform1f(uFrameLineSlip, params.frameLineSlip)
 
         GLES30.glUniform1f(uShowZebra, showZebra)
         GLES30.glUniform1f(uBeforeAfter, beforeAfter)
@@ -919,6 +939,9 @@ uniform float uGateWeave;
 uniform float uImperfectionShake;
 uniform float uRollingShake;
 uniform float uFlicker;
+uniform float uReelFps;
+uniform float uFrameOffsetJitter;
+uniform float uFrameLineSlip;
 
 uniform float uShowZebra;
 uniform float uBeforeAfter;
@@ -951,6 +974,55 @@ float hash12(vec2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
+float hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+
+vec2 applySuper8ReelMotion(vec2 uv, out float frameLineMask) {
+    frameLineMask = 1.0;
+    if (uFrameOffsetJitter <= 0.001 && uFrameLineSlip <= 0.001) return uv;
+
+    // 1. Discrete per-frame index (snaps once per film frame)
+    float frameIdx = floor(uTime * max(uReelFps, 1.0));
+
+    // 2. Per-frame X/Y registration jump (vertical jitter ~2x stronger on real 8mm gates)
+    float jx = (hash11(frameIdx * 1.13 + 17.0) - 0.5) * 2.0 * uFrameOffsetJitter * 0.006;
+    float jy = (hash11(frameIdx * 2.71 + 43.0) - 0.5) * 2.0 * uFrameOffsetJitter * 0.012;
+
+    // 3. Subtle per-frame micro-rotation (±0.4 degrees max)
+    float angle = (hash11(frameIdx * 3.91 + 91.0) - 0.5) * uFrameOffsetJitter * 0.014;
+    float c = cos(angle);
+    float s = sin(angle);
+    vec2 centered = uv - 0.5;
+    centered = mat2(c, -s, s, c) * centered;
+
+    float overscan = 1.0 + uFrameOffsetJitter * 0.018;
+    vec2 outUv = centered / overscan + 0.5 + vec2(jx, jy);
+
+    // 4. Vertical Frame-Line Slip (intermittent claw slip revealing dark inter-frame bar)
+    if (uFrameLineSlip > 0.001) {
+        float slipTrigger = hash11(frameIdx * 5.37 + 11.0);
+        float slipAmount = smoothstep(0.75 - uFrameLineSlip * 0.35, 1.0, slipTrigger);
+        float slipDir = (hash11(frameIdx * 7.19) > 0.5) ? 1.0 : -1.0;
+        float slipY = slipAmount * slipDir * uFrameLineSlip * 0.055;
+        outUv.y += slipY;
+
+        float barThickness = 0.018 * uFrameLineSlip;
+        float distToEdge = min(abs(outUv.y), abs(1.0 - outUv.y));
+        if (outUv.y < 0.0 || outUv.y > 1.0) {
+            outUv.y = fract(outUv.y);
+            frameLineMask = smoothstep(0.0, barThickness, min(outUv.y, 1.0 - outUv.y));
+        } else if (slipAmount > 0.1 && distToEdge < barThickness) {
+            frameLineMask = smoothstep(0.0, barThickness, distToEdge);
+        }
+    }
+
+    return clamp(outUv, 0.0, 1.0);
+}
+
 void main() {
     // Viewfinder-only Before/After bypass
     if (uBeforeAfter > 0.5) {
@@ -977,6 +1049,10 @@ void main() {
     // Rolling shutter wobble driven by vUv.y & uTime
     float rollX = sin(vUv.y * 18.0 + uTime * 9.5) * uRollingShake * 0.006;
     uv += weave + shake + vec2(rollX, 0.0);
+
+    // Super 8mm discrete per-frame registration jitter & frame-line slip
+    float frameLineMask = 1.0;
+    uv = applySuper8ReelMotion(uv, frameLineMask);
 
     // 2. Pre-LUT: Edge-only chromatic aberration
     vec3 col;
@@ -1137,6 +1213,9 @@ void main() {
             col = mix(col, vec3(0.04, 0.52, 1.0), 0.75);
         }
     }
+
+    // Apply Super 8mm inter-frame dark divider bar before Aspect Gate mask
+    col *= frameLineMask;
 
     // 6. Aspect Gate Mask (last stage: identical in viewfinder & MP4)
     if (uAspectGate > 0.0) {

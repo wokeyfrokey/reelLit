@@ -33,6 +33,7 @@ import com.reellits.app.core.CubeLut
 import com.reellits.app.core.CurveChannel
 import com.reellits.app.core.HslAdjustment
 import com.reellits.app.core.HslBand
+import com.reellits.app.core.ReelCadence
 import com.reellits.app.databinding.ActivityMainBinding
 import com.reellits.app.databinding.ItemParamRowBinding
 import com.reellits.app.gl.CinemaRenderer
@@ -199,6 +200,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     lastLiveIso = iso
                     lastLiveShutterNs = shutterNs
+                    renderer.setTargetFps(actualFps)
                     updateFormatPill(actualFps)
                     updateScrubberReadout()
                 }
@@ -783,6 +785,12 @@ class MainActivity : AppCompatActivity() {
                 addParamRow("Blue Sat", p.calibBlueSat, -1f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(calibBlueSat = v) } }
             }
             EditorTab.MOTION -> {
+                addSegmentedRow(ReelCadence.entries.map { it.label }, p.reelCadence.ordinal) { idx ->
+                    updateActivePreset(true) { it.copy(reelCadence = ReelCadence.entries[idx]) }
+                    renderTabContent()
+                }
+                addParamRow("Frame Jitter", p.frameOffsetJitter, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(frameOffsetJitter = v) } }
+                addParamRow("Frame-Line Slip", p.frameLineSlip, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(frameLineSlip = v) } }
                 addParamRow("Gate Weave", p.gateWeave, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(gateWeave = v) } }
                 addParamRow("Imperfection Shake", p.imperfectionShake, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(imperfectionShake = v) } }
                 addParamRow("Rolling Shake", p.rollingShake, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(rollingShake = v) } }
@@ -968,7 +976,10 @@ class MainActivity : AppCompatActivity() {
                 )
                 EditorTab.MOTION -> p.copy(
                     gateWeave = 0f, imperfectionShake = 0f, rollingShake = 0f,
-                    flicker = 0f, aspectGate = AspectGate.FULL_16_9
+                    flicker = 0f, aspectGate = AspectGate.FULL_16_9,
+                    reelCadence = ReelCadence.NATIVE,
+                    frameOffsetJitter = 0f,
+                    frameLineSlip = 0f
                 )
             }
         }

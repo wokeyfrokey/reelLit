@@ -15,6 +15,12 @@ enum class AspectGate(val label: String, val ratio: Float) {
     VERTICAL_9_16("9:16", 9f / 16f)
 }
 
+enum class ReelCadence(val label: String, val fps: Float) {
+    NATIVE("Native", 0f),
+    SUPER_8("18 fps", 18f),
+    SILENT_16("16 fps", 16f)
+}
+
 enum class HslBand(val label: String, val centerHueDeg: Float) {
     RED("Red", 0f),
     ORANGE("Orange", 30f),
@@ -128,7 +134,10 @@ data class CinemaLookParams(
     val imperfectionShake: Float = 0f,    // 0..1
     val rollingShake: Float = 0f,         // 0..1
     val flicker: Float = 0f,              // 0..1
-    val aspectGate: AspectGate = AspectGate.FULL_16_9
+    val aspectGate: AspectGate = AspectGate.FULL_16_9,
+    val reelCadence: ReelCadence = ReelCadence.NATIVE,
+    val frameOffsetJitter: Float = 0f,    // 0..1 — Per-frame X/Y + micro-tilt snap
+    val frameLineSlip: Float = 0f         // 0..1 — Vertical pull-down slip & dark frame-line peek
 ) {
     /** True when the 1/4-res Gaussian ping-pong blur pass can be completely skipped. */
     val needsBlurPass: Boolean

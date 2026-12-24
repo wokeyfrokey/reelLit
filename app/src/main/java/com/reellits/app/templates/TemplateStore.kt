@@ -45,7 +45,10 @@ class TemplateStore(context: Context) {
                 id = meta.id, name = meta.title, iconKey = meta.iconKey, accentHex = meta.accentHex,
                 lutId = meta.id, halation = 0.25f, grain = 0.38f, grainSize = 0.65f,
                 fade = 0.14f, vignette = 0.28f, gateWeave = 0.30f, flicker = 0.22f,
-                aspectGate = AspectGate.REEL_4_3
+                aspectGate = AspectGate.REEL_4_3,
+                reelCadence = com.reellits.app.core.ReelCadence.SUPER_8,
+                frameOffsetJitter = 0.35f,
+                frameLineSlip = 0.25f
             )
             "matinee_35" -> CinemaLookParams(
                 id = meta.id, name = meta.title, iconKey = meta.iconKey, accentHex = meta.accentHex,
@@ -134,11 +137,17 @@ class TemplateStore(context: Context) {
             put("flicker", p.flicker.toDouble())
             put("aspectGate", p.aspectGate.name)
             put("aspectRatio", p.aspectGate.name)
+            put("reelCadence", p.reelCadence.name)
+            put("frameOffsetJitter", p.frameOffsetJitter.toDouble())
+            put("frameLineSlip", p.frameLineSlip.toDouble())
         }
 
         fun fromJson(o: JSONObject): CinemaLookParams {
             val gateName = o.optString("aspectGate", o.optString("aspectRatio", AspectGate.FULL_16_9.name))
             val gate = AspectGate.entries.find { it.name == gateName } ?: AspectGate.FULL_16_9
+            val cadenceName = o.optString("reelCadence", com.reellits.app.core.ReelCadence.NATIVE.name)
+            val cadence = com.reellits.app.core.ReelCadence.entries.find { it.name == cadenceName }
+                ?: com.reellits.app.core.ReelCadence.NATIVE
             val hslArr = o.optJSONArray("hslBands")
             val hsl = List(HslBand.entries.size) { i ->
                 val item = hslArr?.optJSONObject(i)
@@ -205,7 +214,10 @@ class TemplateStore(context: Context) {
                 imperfectionShake = o.optDouble("imperfectionShake", 0.0).toFloat(),
                 rollingShake = o.optDouble("rollingShake", 0.0).toFloat(),
                 flicker = o.optDouble("flicker", 0.0).toFloat(),
-                aspectGate = gate
+                aspectGate = gate,
+                reelCadence = cadence,
+                frameOffsetJitter = o.optDouble("frameOffsetJitter", 0.0).toFloat(),
+                frameLineSlip = o.optDouble("frameLineSlip", 0.0).toFloat()
             )
         }
 
