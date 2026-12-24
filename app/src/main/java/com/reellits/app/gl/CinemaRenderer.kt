@@ -1384,32 +1384,40 @@ void main() {
     uv = applySuper8ReelMotion(uv, frameLineMask);
 
     // 2a. Stage-1 OPTICS — Lens Softness: color-neutral, energy-conserving
-    // 9-tap radial blur sampled DIRECTLY from the camera frame (never the
-    // bright-pass uBlurTex) with fixed virtual texels (1920x1080 space) so the
-    // diffusion radius is identical in viewfinder, 1080p and 4K exports.
-    // Kernel weights sum to exactly 1.0 (0.2 + 4x0.125 + 4x0.075): zero
+    // 13-tap two-ring radial blur sampled DIRECTLY from the camera frame (never
+    // the bright-pass uBlurTex) with fixed portrait virtual texels (uTexelSize)
+    // so the diffusion radius is identical in viewfinder, 1080p and 4K exports.
+    // Kernel weights sum to exactly 1.0 (0.16 + 4x0.09 + 4x0.07 + 4x0.05): zero
     // brightness gain, zero channel skew; strict mix blend, never additive.
+    // Two rings prevent ghosting on sharp edges at max softness (9 virtual px).
     // Runs BEFORE chromatic aberration so fringes are never smeared, and
     // uLensSoftness <= 0.001 is a bit-exact no-op (zero extra taps).
     vec3 col = sampleCam(uv);
     if (uLensSoftness > 0.001) {
-        vec2 stepUv = uTexelSize * mix(1.0, 3.5, uLensSoftness);
-        vec3 soft = col * 0.2
-            + sampleCam(uv + vec2(stepUv.x, 0.0)) * 0.125
-            + sampleCam(uv - vec2(stepUv.x, 0.0)) * 0.125
-            + sampleCam(uv + vec2(0.0, stepUv.y)) * 0.125
-            + sampleCam(uv - vec2(0.0, stepUv.y)) * 0.125
-            + sampleCam(uv + stepUv) * 0.075
-            + sampleCam(uv - stepUv) * 0.075
-            + sampleCam(uv + vec2(stepUv.x, -stepUv.y)) * 0.075
-            + sampleCam(uv + vec2(-stepUv.x, stepUv.y)) * 0.075;
-        col = mix(col, soft, clamp(uLensSoftness * 0.75, 0.0, 0.75));
+        vec2 stepUv = uTexelSize * mix(1.5, 9.0, uLensSoftness);
+        vec2 halfStep = stepUv * 0.5;
+        vec3 soft = col * 0.16
+            + sampleCam(uv + vec2(halfStep.x, 0.0)) * 0.09
+            + sampleCam(uv - vec2(halfStep.x, 0.0)) * 0.09
+            + sampleCam(uv + vec2(0.0, halfStep.y)) * 0.09
+            + sampleCam(uv - vec2(0.0, halfStep.y)) * 0.09
+            + sampleCam(uv + vec2(stepUv.x, 0.0)) * 0.07
+            + sampleCam(uv - vec2(stepUv.x, 0.0)) * 0.07
+            + sampleCam(uv + vec2(0.0, stepUv.y)) * 0.07
+            + sampleCam(uv - vec2(0.0, stepUv.y)) * 0.07
+            + sampleCam(uv + stepUv) * 0.05
+            + sampleCam(uv - stepUv) * 0.05
+            + sampleCam(uv + vec2(stepUv.x, -stepUv.y)) * 0.05
+            + sampleCam(uv + vec2(-stepUv.x, stepUv.y)) * 0.05;
+        col = mix(col, soft, clamp(uLensSoftness * 0.95, 0.0, 0.95));
     }
 
-    // 2b. Pre-LUT: Edge-weighted radial chromatic aberration (phosLit cubic falloff)
+    // 2b. Pre-LUT: Edge-weighted radial chromatic aberration
+    // Combines linear + cubic falloff so fringes read cleanly inward from the
+    // corners at high values while staying subtle near center and zero at 0.0.
     vec2 caCentered = uv - 0.5;
     if (uChromaAb > 0.001) {
-        vec2 off = caCentered * dot(caCentered, caCentered) * (uChromaAb * 0.018);
+        vec2 off = caCentered * (dot(caCentered, caCentered) + 0.12) * (uChromaAb * 0.045);
         col = vec3(
             sampleCam(uv + off).r,
             col.g,
