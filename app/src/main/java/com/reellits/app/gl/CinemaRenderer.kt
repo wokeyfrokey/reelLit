@@ -668,8 +668,11 @@ class CinemaRenderer(
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         }
 
-        // Clarity chain: full-frame (unthresholded) low-frequency field.
-        // Pass 1c OES downsample -> fboC, 2c horizontal -> fboD, 3c vertical -> fboC.
+        // Clarity chain: full-frame (unthresholded) low-frequency field,
+        // phosLit-exact symmetric shape: 1c pure downsample -> fboC,
+        // 2c horizontal -> fboD, 3c vertical -> fboC (final field lives in texC).
+        // Zero direction collapses the 9-tap kernel to the center texel (weights
+        // sum 1.0), so 1c is a plain resample, and H x V stays isotropic.
         if (kotlin.math.abs(params.clarity) > 0.001f) {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, clarityFboC)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -677,7 +680,7 @@ class CinemaRenderer(
             GLES30.glUniform1i(uBlurOesTex, 0)
             GLES30.glUniform1i(uBlurTex, 1)
             GLES30.glUniform2f(uBlurTexel, 1f / blurWidth, 1f / blurHeight)
-            GLES30.glUniform2f(uBlurDir, 1f, 0f)
+            GLES30.glUniform2f(uBlurDir, 0f, 0f)
             GLES30.glUniform1i(uBlurIsOes, 1)
             GLES30.glUniformMatrix4fv(uBlurStMatrix, 1, false, stMatrix, 0)
             GLES30.glUniform2f(uBlurContentScale, 1f, 1f)
@@ -687,14 +690,14 @@ class CinemaRenderer(
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, clarityFboD)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, clarityTexC)
-            GLES30.glUniform2f(uBlurDir, 0f, 1f)
+            GLES30.glUniform2f(uBlurDir, 1f, 0f)
             GLES30.glUniform1i(uBlurIsOes, 0)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, clarityFboC)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, clarityTexD)
-            GLES30.glUniform2f(uBlurDir, 0f, 1.5f)
+            GLES30.glUniform2f(uBlurDir, 0f, 1f)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         }
 
