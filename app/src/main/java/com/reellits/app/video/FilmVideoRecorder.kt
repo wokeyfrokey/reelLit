@@ -63,7 +63,8 @@ class FilmVideoRecorder(private val context: Context) {
         height: Int,
         fps: Int,
         preset: CinemaLookParams,
-        recordAudio: Boolean = true
+        recordAudio: Boolean = true,
+        orientationHint: Int = 0
     ): RecordingSession? {
         if (isRecording.get()) return null
 
@@ -79,7 +80,7 @@ class FilmVideoRecorder(private val context: Context) {
         pendingUri = videoUri
         pfd = fd
 
-        val bitrate = if (width >= 3840) 32_000_000 else 16_000_000
+        val bitrate = if (maxOf(width, height) >= 3840) 32_000_000 else 16_000_000
         val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
@@ -127,7 +128,9 @@ class FilmVideoRecorder(private val context: Context) {
             }
         }.getOrDefault(false)
 
-        muxer = MediaMuxer(fd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        muxer = MediaMuxer(fd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
+            setOrientationHint(orientationHint)
+        }
         videoTrackIndex = -1
         audioTrackIndex = -1
         videoConfigReady = false

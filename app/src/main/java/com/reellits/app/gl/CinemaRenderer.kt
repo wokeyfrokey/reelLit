@@ -91,6 +91,7 @@ class CinemaRenderer(
     private var uTexelSize = -1
     private var uSurfaceAspect = -1
     private var uAspectGate = -1
+    private var uContentScale = -1
 
     private var uIntensity = -1
     private var uExposureEv = -1
@@ -365,6 +366,7 @@ class CinemaRenderer(
         uTexelSize = GLES30.glGetUniformLocation(compositeProgram, "uTexelSize")
         uSurfaceAspect = GLES30.glGetUniformLocation(compositeProgram, "uSurfaceAspect")
         uAspectGate = GLES30.glGetUniformLocation(compositeProgram, "uAspectGate")
+        uContentScale = GLES30.glGetUniformLocation(compositeProgram, "uContentScale")
 
         uIntensity = GLES30.glGetUniformLocation(compositeProgram, "uIntensity")
         uExposureEv = GLES30.glGetUniformLocation(compositeProgram, "uExposureEv")
@@ -550,8 +552,22 @@ class CinemaRenderer(
         GLES30.glUniformMatrix4fv(uStMatrix, 1, false, stMatrix, 0)
         GLES30.glUniform1f(uTime, timeSec)
         GLES30.glUniform2f(uTexelSize, 1f / width, 1f / height)
-        GLES30.glUniform1f(uSurfaceAspect, width.toFloat() / height.toFloat())
+        val surfaceAspect = width.toFloat() / height.toFloat()
+        val streamAspect = 9f / 16f
+        val scaleX: Float
+        val scaleY: Float
+        if (surfaceAspect < streamAspect) {
+            // Viewfinder is taller/narrower than 9:16 (e.g. S24 Ultra 19.5:9) -> crop left/right
+            scaleX = surfaceAspect / streamAspect
+            scaleY = 1f
+        } else {
+            // Surface is wider than 9:16 -> crop top/bottom
+            scaleX = 1f
+            scaleY = streamAspect / surfaceAspect
+        }
+        GLES30.glUniform1f(uSurfaceAspect, surfaceAspect)
         GLES30.glUniform1f(uAspectGate, params.aspectGate.ratio)
+        GLES30.glUniform2f(uContentScale, scaleX, scaleY)
 
         GLES30.glUniform1f(uIntensity, params.intensity)
         GLES30.glUniform1f(uExposureEv, params.exposureEv)
@@ -856,6 +872,7 @@ uniform float uTime;
 uniform vec2 uTexelSize;
 uniform float uSurfaceAspect;
 uniform float uAspectGate;
+uniform vec2 uContentScale;
 
 uniform float uIntensity;
 uniform float uExposureEv;
@@ -908,7 +925,8 @@ uniform float uBeforeAfter;
 uniform float uCompareSplitX;
 
 vec3 sampleCam(vec2 uv) {
-    vec2 t = (uStMatrix * vec4(clamp(uv, 0.0, 1.0), 0.0, 1.0)).xy;
+    vec2 c = (uv - 0.5) * uContentScale + 0.5;
+    vec2 t = (uStMatrix * vec4(clamp(c, 0.0, 1.0), 0.0, 1.0)).xy;
     return texture(uOesTex, clamp(t, 0.0, 1.0)).rgb;
 }
 

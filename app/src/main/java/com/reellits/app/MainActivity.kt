@@ -775,10 +775,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startRecording() {
-        val size = cameraController.activeSize()
+        val rawSize = cameraController.activeSize()
+        val sensorDeg = cameraController.sensorOrientationDeg()
+        val isRotated = sensorDeg == 90 || sensorDeg == 270
+        val recWidth = if (isRotated) minOf(rawSize.width, rawSize.height) else maxOf(rawSize.width, rawSize.height)
+        val recHeight = if (isRotated) maxOf(rawSize.width, rawSize.height) else minOf(rawSize.width, rawSize.height)
         val fps = cameraController.currentConfig().targetFps
         val hasAudio = hasPermission(Manifest.permission.RECORD_AUDIO)
-        val session = recorder.start(size.width, size.height, fps, activePreset, recordAudio = hasAudio)
+        val session = recorder.start(
+            width = recWidth,
+            height = recHeight,
+            fps = fps,
+            preset = activePreset,
+            recordAudio = hasAudio,
+            orientationHint = 0
+        )
         if (session == null) {
             Toast.makeText(this, "Could not start recording", Toast.LENGTH_SHORT).show()
             return
