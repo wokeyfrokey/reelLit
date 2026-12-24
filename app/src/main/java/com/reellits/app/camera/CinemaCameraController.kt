@@ -20,6 +20,7 @@ import android.util.Size
 import android.view.Surface
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Dedicated Camera2 HAL controller for clean TEMPLATE_RECORD video streaming.
@@ -64,9 +65,16 @@ class CinemaCameraController(
     private var previewSurface: Surface? = null
     private var surfaceTexture: SurfaceTexture? = null
 
-    private var lenses: List<PhysicalLens> = emptyList()
-    private var activeLensIndex: Int = 0
-    private var config = Config()
+    // @Volatile + AtomicReference: updateConfig()/selectLens() mutate config
+    // synchronously on the CALLER (UI) thread via CAS so readouts refreshed in
+    // the same click never observe stale fps/shutter, while the camera handler
+    // thread reads them for every request build.
+    @Volatile private var lenses: List<PhysicalLens> = emptyList()
+    @Volatile private var activeLensIndex: Int = 0
+    private val configRef = AtomicReference(Config())
+    private var config: Config
+        get() = configRef.get()
+        private set(value) { configRef.set(value) }
     private var lastReportedIso: Int = 100
     private var lastReportedShutterNs: Long = 1_000_000_000L / 48L
 
@@ -167,18 +175,24 @@ class CinemaCameraController(
     }
 
     fun selectLens(index: Int) {
-        handler?.post {
-            if (index !in lenses.indices) return@post
-            activeLensIndex = index
-            // A lock captured on the old lens belongs to that sensor's photometry:
-            // clear it so the new stream never starts with stale AE_LOCK/AUTO-AF.
-            aeAfLocked = false
-            val lens = lenses[index]
-            // Validate FPS against the newly selected lens
-            if (config.targetFps !in lens.supportedFps) {
-                val fallback = lens.supportedFps.minByOrNull { abs(it - config.targetFps) } ?: 30
-                config = resnapShutter180(config, config.copy(targetFps = fallback))
+        if (index !in lenses.indices) return
+        activeLensIndex = index
+        // A lock captured on the old lens belongs to that sensor's photometry:
+        // clear it so the new stream never starts with stale AE_LOCK/AUTO-AF.
+        aeAfLocked = false
+        val lens = lenses[index]
+        // Validate FPS against the newly selected lens (CAS: races with any
+        // concurrent updateConfig() can never lose an update).
+        if (config.targetFps !in lens.supportedFps) {
+            configRef.updateAndGet { prev ->
+                if (prev.targetFps in lens.supportedFps) prev
+                else {
+                    val fallback = lens.supportedFps.minByOrNull { abs(it - prev.targetFps) } ?: 30
+                    resnapShutter180(prev, prev.copy(targetFps = fallback))
+                }
             }
+        }
+        handler?.post {
             if (lens.logicalCameraId != logicalCameraId) {
                 openCameraInternal(lens.logicalCameraId)
             } else {
@@ -204,8 +218,11 @@ class CinemaCameraController(
     }
 
     fun updateConfig(transform: (Config) -> Config) {
-        handler?.post {
-            val prev = config
+        // Mutate immediately via CAS on the caller thread: MainActivity's
+        // updateFormatPill()/updateScrubberReadout() run inside the same click
+        // and must observe the new fps (plus 180-degree resnap) right away.
+        var recreateSessionNeeded = false
+        configRef.updateAndGet { prev ->
             var next = transform(prev)
             val lens = lenses.getOrNull(activeLensIndex)
             if (lens != null && next.targetFps !in lens.supportedFps) {
@@ -213,8 +230,11 @@ class CinemaCameraController(
                 next = next.copy(targetFps = fallback)
             }
             next = resnapShutter180(prev, next)
-            config = next
-            if (prev.use4k != next.use4k) {
+            recreateSessionNeeded = prev.use4k != next.use4k
+            next
+        }
+        handler?.post {
+            if (recreateSessionNeeded) {
                 recreateSession()
             } else {
                 updateRepeatingRequest()
