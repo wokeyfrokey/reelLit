@@ -891,23 +891,6 @@ float hash12(vec2 p) {
 }
 
 void main() {
-    // 6. Aspect Gate Mask check (same in viewfinder & MP4)
-    if (uAspectGate > 0.0 && uBeforeAfter < 0.5) {
-        if (uSurfaceAspect < uAspectGate - 0.01) {
-            float bar = (1.0 - (uSurfaceAspect / uAspectGate)) * 0.5;
-            if (vUv.y < bar || vUv.y > 1.0 - bar) {
-                fragColor = vec4(0.0, 0.0, 0.0, 1.0);
-                return;
-            }
-        } else if (uSurfaceAspect > uAspectGate + 0.01) {
-            float bar = (1.0 - (uAspectGate / uSurfaceAspect)) * 0.5;
-            if (vUv.x < bar || vUv.x > 1.0 - bar) {
-                fragColor = vec4(0.0, 0.0, 0.0, 1.0);
-                return;
-            }
-        }
-    }
-
     // Viewfinder-only Before/After bypass
     if (uBeforeAfter > 0.5) {
         fragColor = vec4(sampleCam(vUv), 1.0);
@@ -1070,6 +1053,27 @@ void main() {
             col = mix(col, vec3(1.0, 0.23, 0.19), 0.75);
         } else if (zl < 0.03 && stripe > 0.5) {
             col = mix(col, vec3(0.04, 0.52, 1.0), 0.75);
+        }
+    }
+
+    // 6. Aspect Gate Mask (last stage: identical in viewfinder & MP4)
+    if (uAspectGate > 0.0) {
+        if (uAspectGate > uSurfaceAspect + 0.01) {
+            // Letterbox (top & bottom black bars for 1.85:1, 2.39:1)
+            float visibleHeight = uSurfaceAspect / uAspectGate;
+            float margin = (1.0 - visibleHeight) * 0.5;
+            if (vUv.y < margin || vUv.y > 1.0 - margin) {
+                fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                return;
+            }
+        } else if (uAspectGate < uSurfaceAspect - 0.01) {
+            // Pillarbox (left & right black bars for 4:3, 1:1, 9:16)
+            float visibleWidth = uAspectGate / uSurfaceAspect;
+            float margin = (1.0 - visibleWidth) * 0.5;
+            if (vUv.x < margin || vUv.x > 1.0 - margin) {
+                fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                return;
+            }
         }
     }
 

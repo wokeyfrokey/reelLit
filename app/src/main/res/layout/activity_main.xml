@@ -83,6 +83,16 @@
             android:text="1080P" />
 
         <TextView
+            android:id="@+id/pillAspect"
+            style="@style/ReelLits.CapsulePill"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:background="@drawable/bg_capsule_pill"
+            android:minWidth="44dp"
+            android:text="16:9" />
+
+        <TextView
             android:id="@+id/pillShutterLock"
             style="@style/ReelLits.CapsulePill"
             android:layout_width="wrap_content"

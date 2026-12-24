@@ -219,6 +219,19 @@ class MainActivity : AppCompatActivity() {
             b.pillRes.text = if (next4k) "4K" else "1080P"
         }
 
+        updateAspectPill()
+        b.pillAspect.setOnClickListener { view ->
+            haptic(view)
+            val gates = AspectGate.entries
+            val next = gates[(activePreset.aspectGate.ordinal + 1) % gates.size]
+            updateActivePreset(pushUndo = true) { it.copy(aspectGate = next) }
+            persistActivePreset()
+            updateAspectPill()
+            if (dockState == DockState.PRESET_EDITOR && activeTab == EditorTab.MOTION) {
+                renderTabContent()
+            }
+        }
+
         b.pillShutterLock.setOnClickListener { view ->
             haptic(view)
             val next = !cameraController.currentConfig().shutter180Lock
@@ -319,6 +332,7 @@ class MainActivity : AppCompatActivity() {
                 redoStack.clear()
                 uploadCurrentLut()
                 renderer.setParams(activePreset)
+                updateAspectPill()
                 presetAdapter.submit(presets, activePreset.id)
             },
             onTapActive = {
@@ -846,15 +860,23 @@ class MainActivity : AppCompatActivity() {
         redoStack.clear()
     }
 
+    private fun updateAspectPill() {
+        val gate = activePreset.aspectGate
+        b.pillAspect.text = gate.label
+        b.pillAspect.setTextColor(if (gate != AspectGate.FULL_16_9) AMBER else WHITE)
+    }
+
     private fun updateActivePreset(pushUndo: Boolean, transform: (CinemaLookParams) -> CinemaLookParams) {
         if (pushUndo) pushUndoSnapshot()
         activePreset = transform(activePreset)
         renderer.setParams(activePreset)
+        updateAspectPill()
     }
 
     private fun syncAfterPresetChange() {
         uploadCurrentLut()
         renderer.setParams(activePreset)
+        updateAspectPill()
         b.editorPresetName.setText(activePreset.name)
         renderTabContent()
     }
