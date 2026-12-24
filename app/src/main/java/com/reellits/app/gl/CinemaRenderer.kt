@@ -26,8 +26,10 @@ import java.util.concurrent.atomic.AtomicReference
  * Dual-surface shared-context EGL14 + OpenGL ES 3.0 renderer.
  *
  * Single-Pass Compute, Dual-Surface Draw:
- * 1. Runs Passes 1-3 (1/4-res separable 9-tap Gaussian ping-pong blur fboA <-> fboB) once per frame
- *    (skipped completely when halation, bloom, and clarity are neutral).
+ * 1. Runs Passes 1-3 once per frame (skipped when neutral): a 0.78-threshold
+ *    glow chain (1/4-res separable Gaussian ping-pong fboA <-> fboB, halation/bloom)
+ *    and a separate unthresholded low-frequency clarity chain (fboC <-> fboD),
+ *    mirroring phosLit's dual FBO pair.
  * 2. Draws Pass 4 to the Viewfinder EGLSurface with uShowZebra and uBeforeAfter enabled as toggled.
  * 3. When recording is active, switches eglMakeCurrent to the MediaCodec input EGLSurface,
  *    draws Pass 4 with viewfinder overlays forced to 0.0, stamps eglPresentationTimeANDROID
@@ -63,6 +65,13 @@ class CinemaRenderer(
     private var blurTexA = 0
     private var blurFboB = 0
     private var blurTexB = 0
+    // Separate UNthresholded low-frequency chain for clarity (fboC <-> fboD,
+    // final field in texC). phosLit parity: sharing one chain with a conditional
+    // threshold re-ungated the halation warm add whenever clarity != 0.
+    private var clarityFboC = 0
+    private var clarityTexC = 0
+    private var clarityFboD = 0
+    private var clarityTexD = 0
     private var blurWidth = 0
     private var blurHeight = 0
 
@@ -86,6 +95,7 @@ class CinemaRenderer(
 
     private var uOesTex = -1
     private var uBlurInputTex = -1
+    private var uClarityInputTex = -1
     private var uLutTex = -1
     private var uCurveTex = -1
     private var uStMatrix = -1
@@ -432,6 +442,7 @@ class CinemaRenderer(
         compositeProgram = createProgram(QUAD_VERTEX_SHADER, PASS4_FRAGMENT_SHADER)
         uOesTex = loc(compositeProgram, "uOesTex")
         uBlurInputTex = loc(compositeProgram, "uBlurTex")
+        uClarityInputTex = loc(compositeProgram, "uClarityTex")
         uLutTex = loc(compositeProgram, "uLutTex")
         uCurveTex = loc(compositeProgram, "uCurveTex")
         uStMatrix = loc(compositeProgram, "uStMatrix")
@@ -616,43 +627,76 @@ class CinemaRenderer(
         GLES30.glBindVertexArray(vao)
         GLES30.glViewport(0, 0, blurWidth, blurHeight)
 
-        // Pass 1: Extract bright highlights & blur horizontally into fboA.
-        // The glow field is baked in FULL upright content space (scale 1,1) so it
-        // is target-independent: Pass 4 remaps it through each draw's own
-        // uContentScale (viewfinder panel crop OR encoder framing), which is what
-        // keeps halation/bloom pixel-aligned in the .mp4 — baking the viewfinder
-        // crop into this texture previously misaligned the encoder's glow.
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blurFboA)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-        GLES30.glUniform1i(uBlurOesTex, 0)
-        GLES30.glUniform1i(uBlurTex, 1)
-        GLES30.glUniform2f(uBlurTexel, 1f / blurWidth, 1f / blurHeight)
-        GLES30.glUniform2f(uBlurDir, 1f, 0f)
-        GLES30.glUniform1i(uBlurIsOes, 1)
-        GLES30.glUniformMatrix4fv(uBlurStMatrix, 1, false, stMatrix, 0)
-        GLES30.glUniform2f(uBlurContentScale, 1f, 1f)
-        // Softness is a Stage-1 direct-camera mix and NEVER uses this FBO;
-        // forcing threshold 0 here used to ungate halation/bloom across the
-        // whole frame the moment softness rose (tinted full-frame wash).
-        GLES30.glUniform1f(uBlurThreshold, if (params.clarity != 0f) 0.0f else 0.78f)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        // Glow chain (halation/bloom): ALWAYS the 0.78 bright-pass, regardless of
+        // clarity. Clarity gets its own unthresholded chain below (phosLit dual
+        // pair) — sharing one FBO with a conditional threshold used to ungate the
+        // warm halation add across the whole frame whenever clarity != 0.
+        if (params.halation > 0.001f || params.bloom > 0.001f) {
+            // Pass 1: Extract bright highlights & blur horizontally into fboA.
+            // The glow field is baked in FULL upright content space (scale 1,1) so it
+            // is target-independent: Pass 4 remaps it through each draw's own
+            // uContentScale (viewfinder panel crop OR encoder framing), which is what
+            // keeps halation/bloom pixel-aligned in the .mp4 — baking the viewfinder
+            // crop into this texture previously misaligned the encoder's glow.
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blurFboA)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+            GLES30.glUniform1i(uBlurOesTex, 0)
+            GLES30.glUniform1i(uBlurTex, 1)
+            GLES30.glUniform2f(uBlurTexel, 1f / blurWidth, 1f / blurHeight)
+            GLES30.glUniform2f(uBlurDir, 1f, 0f)
+            GLES30.glUniform1i(uBlurIsOes, 1)
+            GLES30.glUniformMatrix4fv(uBlurStMatrix, 1, false, stMatrix, 0)
+            GLES30.glUniform2f(uBlurContentScale, 1f, 1f)
+            GLES30.glUniform1f(uBlurThreshold, 0.78f)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
-        // Pass 2: Vertical blur fboA -> fboB
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blurFboB)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexA)
-        GLES30.glUniform2f(uBlurDir, 0f, 1f)
-        GLES30.glUniform1i(uBlurIsOes, 0)
-        GLES30.glUniform1f(uBlurThreshold, 0.0f)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            // Pass 2: Vertical blur fboA -> fboB
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blurFboB)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexA)
+            GLES30.glUniform2f(uBlurDir, 0f, 1f)
+            GLES30.glUniform1i(uBlurIsOes, 0)
+            GLES30.glUniform1f(uBlurThreshold, 0.0f)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
-        // Pass 3: Second horizontal pass fboB -> fboA (wider filmic glow)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blurFboA)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexB)
-        GLES30.glUniform2f(uBlurDir, 1.5f, 0f)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            // Pass 3: Second horizontal pass fboB -> fboA (wider filmic glow)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blurFboA)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexB)
+            GLES30.glUniform2f(uBlurDir, 1.5f, 0f)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        }
+
+        // Clarity chain: full-frame (unthresholded) low-frequency field.
+        // Pass 1c OES downsample -> fboC, 2c horizontal -> fboD, 3c vertical -> fboC.
+        if (kotlin.math.abs(params.clarity) > 0.001f) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, clarityFboC)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+            GLES30.glUniform1i(uBlurOesTex, 0)
+            GLES30.glUniform1i(uBlurTex, 1)
+            GLES30.glUniform2f(uBlurTexel, 1f / blurWidth, 1f / blurHeight)
+            GLES30.glUniform2f(uBlurDir, 1f, 0f)
+            GLES30.glUniform1i(uBlurIsOes, 1)
+            GLES30.glUniformMatrix4fv(uBlurStMatrix, 1, false, stMatrix, 0)
+            GLES30.glUniform2f(uBlurContentScale, 1f, 1f)
+            GLES30.glUniform1f(uBlurThreshold, 0.0f)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, clarityFboD)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, clarityTexC)
+            GLES30.glUniform2f(uBlurDir, 0f, 1f)
+            GLES30.glUniform1i(uBlurIsOes, 0)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, clarityFboC)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, clarityTexD)
+            GLES30.glUniform2f(uBlurDir, 0f, 1.5f)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        }
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glBindVertexArray(0)
@@ -678,6 +722,10 @@ class CinemaRenderer(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexA)
         GLES30.glUniform1i(uBlurInputTex, 1)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE4)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, clarityTexC)
+        GLES30.glUniform1i(uClarityInputTex, 4)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId)
@@ -841,14 +889,16 @@ class CinemaRenderer(
         blurWidth = nw
         blurHeight = nh
 
-        val fbos = IntArray(2)
-        val texs = IntArray(2)
-        GLES30.glGenFramebuffers(2, fbos, 0)
-        GLES30.glGenTextures(2, texs, 0)
+        val fbos = IntArray(4)
+        val texs = IntArray(4)
+        GLES30.glGenFramebuffers(4, fbos, 0)
+        GLES30.glGenTextures(4, texs, 0)
         blurFboA = fbos[0]; blurTexA = texs[0]
         blurFboB = fbos[1]; blurTexB = texs[1]
+        clarityFboC = fbos[2]; clarityTexC = texs[2]
+        clarityFboD = fbos[3]; clarityTexD = texs[3]
 
-        for (idx in 0..1) {
+        for (idx in 0..3) {
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texs[idx])
             GLES30.glTexImage2D(
                 GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, nw, nh, 0,
@@ -871,10 +921,17 @@ class CinemaRenderer(
     }
 
     private fun deleteBlurFbos() {
-        if (blurFboA != 0) {
-            GLES30.glDeleteFramebuffers(2, intArrayOf(blurFboA, blurFboB), 0)
-            GLES30.glDeleteTextures(2, intArrayOf(blurTexA, blurTexB), 0)
+        if (blurFboA != 0 || clarityFboC != 0) {
+            if (blurFboA != 0) {
+                GLES30.glDeleteFramebuffers(2, intArrayOf(blurFboA, blurFboB), 0)
+                GLES30.glDeleteTextures(2, intArrayOf(blurTexA, blurTexB), 0)
+            }
+            if (clarityFboC != 0) {
+                GLES30.glDeleteFramebuffers(2, intArrayOf(clarityFboC, clarityFboD), 0)
+                GLES30.glDeleteTextures(2, intArrayOf(clarityTexC, clarityTexD), 0)
+            }
             blurFboA = 0; blurFboB = 0; blurTexA = 0; blurTexB = 0
+            clarityFboC = 0; clarityFboD = 0; clarityTexC = 0; clarityTexD = 0
         }
     }
 
@@ -1092,6 +1149,7 @@ out vec4 fragColor;
 
 uniform samplerExternalOES uOesTex;
 uniform sampler2D uBlurTex;
+uniform sampler2D uClarityTex;
 uniform sampler3D uLutTex;
 uniform sampler2D uCurveTex;
 uniform mat4 uStMatrix;
@@ -1408,17 +1466,24 @@ void main() {
     // sampleCam) so viewfinder and encoder glow land on the same scene point.
     // Lens Softness is NOT here anymore: it is a Stage-1 neutral camera-space
     // mix; sharing this thresholded field caused a full-frame tinted wash.
+    // Clarity reads its OWN unthresholded chain (uClarityTex): reading the glow
+    // bright-pass as the low-frequency field left mid/shadow local contrast at
+    // zero, and forcing that chain unthresholded ungated the warm halation add.
     if (uHalation > 0.001 || uBloom > 0.001 || abs(uClarity) > 0.001) {
-        vec2 blurUv = (uv - 0.5) * uContentScale + 0.5;
-        vec3 blurCol = texture(uBlurTex, clamp(blurUv, 0.0, 1.0)).rgb;
-        col += (col - blurCol) * (uClarity * 0.6);
-        // Halation: red-orange scatter added onto the bright-pass field
-        // (phosLit coefficients: vec3(1.0, 0.24, 0.04) * uHalation * 1.15)
-        if (uHalation > 0.001) {
-            col += blurCol * vec3(1.0, 0.24, 0.04) * (uHalation * 1.15);
+        vec2 blurUv = clamp((uv - 0.5) * uContentScale + 0.5, 0.0, 1.0);
+        if (abs(uClarity) > 0.001) {
+            col += (col - texture(uClarityTex, blurUv).rgb) * (uClarity * 0.6);
         }
-        // Bloom: neutral Pro-Mist diffusion (phosLit: glow * uBloom * 0.45)
-        col += blurCol * (uBloom * 0.45);
+        if (uHalation > 0.001 || uBloom > 0.001) {
+            vec3 blurCol = texture(uBlurTex, blurUv).rgb;
+            // Halation: red-orange scatter added onto the bright-pass field
+            // (phosLit coefficients: vec3(1.0, 0.24, 0.04) * uHalation * 1.15)
+            if (uHalation > 0.001) {
+                col += blurCol * vec3(1.0, 0.24, 0.04) * (uHalation * 1.15);
+            }
+            // Bloom: neutral Pro-Mist diffusion (phosLit: glow * uBloom * 0.45)
+            col += blurCol * (uBloom * 0.45);
+        }
         col = clamp(col, 0.0, 1.0);
     }
 
