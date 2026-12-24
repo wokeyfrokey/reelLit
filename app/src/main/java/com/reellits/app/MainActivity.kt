@@ -331,7 +331,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         recTimerJob?.cancel()
-        if (isRecording) runCatching { recorder.stop() }
+        if (isRecording) {
+            // Mirror stopRecording(): latch the encoder EGLSurface off the codec
+            // Surface BEFORE the recorder releases it, or an in-flight GL swap
+            // hits a released native window (EGL-driver SIGSEGV).
+            renderer.detachEncoderSurface()
+            runCatching { recorder.stop() }
+        }
         cameraController.stop()
         renderer.detachViewfinder()
         super.onDestroy()

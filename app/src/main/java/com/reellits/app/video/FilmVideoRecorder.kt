@@ -29,7 +29,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Writes atomically via IS_PENDING MediaStore to DCIM/reelLits/reelLits_<ts>.mp4 paired with
  * a matching .json recipe sidecar in Documents/reelLits/.
  */
-class FilmVideoRecorder(private val context: Context) {
+class FilmVideoRecorder(context: Context) {
+
+    // Audio/muxer pump threads can outlive stop()'s bounded joins; anchoring an
+    // application context here keeps a leaked-in-flight thread from stranding
+    // the whole MainActivity. MediaStore + FileProvider need no Activity.
+    private val context: Context = context.applicationContext
 
     data class RecordingSession(
         val inputSurface: Surface,
@@ -125,28 +130,41 @@ class FilmVideoRecorder(private val context: Context) {
                 setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, minBuf)
             }
-            val aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
-                configure(aFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                start()
-            }
-            val rec = AudioRecord(
-                MediaRecorder.AudioSource.CAMCORDER,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            )
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                rec.release()
-                aCodec.stop()
-                aCodec.release()
+            var aCodec: MediaCodec? = null
+            var rec: AudioRecord? = null
+            val ok = try {
+                aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+                    configure(aFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    start()
+                }
+                rec = AudioRecord(
+                    MediaRecorder.AudioSource.CAMCORDER,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    rec.startRecording()
+                    // Publish fields only after full success: a startRecording()
+                    // throw must leave them null so cleanup owns the locals only.
+                    audioEncoder = aCodec
+                    audioRecord = rec
+                    true
+                } else false
+            } catch (t: Throwable) {
+                // Constructor/state/startRecording blowups must NOT strand a
+                // live codec instance or an open CAMCORDER capture on the S24:
+                // a leaked AudioRecord keeps the mic claimed and the next
+                // encoder create dies with ERROR_BUSY.
                 false
-            } else {
-                audioEncoder = aCodec
-                audioRecord = rec
-                rec.startRecording()
-                true
             }
+            if (!ok) {
+                runCatching { rec?.release() }
+                runCatching { aCodec?.stop() }
+                runCatching { aCodec?.release() }
+            }
+            ok
         }.getOrDefault(false)
 
         val mux = runCatching {
@@ -159,6 +177,14 @@ class FilmVideoRecorder(private val context: Context) {
             videoEncoder = null
             runCatching { inputSurface?.release() }
             inputSurface = null
+            // Audio was already fully started at this point: release it here or
+            // the CAMCORDER capture + AAC codec leak for the whole process.
+            runCatching { audioRecord?.stop() }
+            runCatching { audioRecord?.release() }
+            audioRecord = null
+            runCatching { audioEncoder?.stop() }
+            runCatching { audioEncoder?.release() }
+            audioEncoder = null
             runCatching { context.contentResolver.delete(videoUri, null, null) }
             runCatching { fd.close() }
             pendingUri = null
