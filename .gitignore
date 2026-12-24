@@ -53,3 +53,9 @@ Desktop.ini
 # Temporary media / exported test files
 *.mp4
 *.cube
+
+# Android GitHub Updater Kit (signing & secrets)
+*base64*.txt
+.env
+tools/*.exe
+android-github-updater-kit.zip
