@@ -21,6 +21,9 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.updatePadding
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.reellits.app.camera.CinemaCameraController
@@ -126,6 +129,25 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         b = ActivityMainBinding.inflate(layoutInflater)
         setContentView(b.root)
+
+        ViewCompat.setOnApplyWindowInsetsListener(b.root) { _, insets ->
+            val topBars = insets.getInsets(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            b.topTelemetryBar.updatePadding(
+                top = topBars.top + dp(6),
+                left = topBars.left + dp(10),
+                right = topBars.right + dp(10)
+            )
+            b.bottomDeck.updatePadding(
+                bottom = navBars.bottom,
+                left = navBars.left,
+                right = navBars.right
+            )
+            insets
+        }
+        ViewCompat.requestApplyInsets(b.root)
 
         templateStore = TemplateStore(this)
         presets = templateStore.loadAll().toMutableList()
