@@ -54,6 +54,7 @@ import kotlin.math.roundToInt
 class MainActivity : AppCompatActivity() {
 
     private enum class DockState { CAMERA, PRESET_EDITOR }
+    private enum class ScrubberMode { EV, SHUTTER }
 
     private enum class EditorTab(val label: String) {
         LUT("LUT"),
@@ -67,6 +68,8 @@ class MainActivity : AppCompatActivity() {
         CALIB("Calib"),
         MOTION("Motion")
     }
+
+    private data class ShutterStop(val label: String, val denom: Int?) // null denom = special (AUTO or 180°)
 
     private lateinit var b: ActivityMainBinding
     private lateinit var templateStore: TemplateStore
@@ -85,12 +88,22 @@ class MainActivity : AppCompatActivity() {
     private var activeHslBand = 0
     private var activeGradeWheel = 0 // 0=Shadows, 1=Midtones, 2=Highlights, 3=Global
 
+    private var scrubberMode = ScrubberMode.EV
+    private var selectedShutterIdx = 1 // 180° default
+    private var selectedIsoIdx = 2     // ISO 200 default
+    private var lastLiveIso = 100
+    private var lastLiveShutterNs = 1_000_000_000L / 48L
+
     private val undoStack = ArrayDeque<CinemaLookParams>()
     private val redoStack = ArrayDeque<CinemaLookParams>()
 
     private var isRecording = false
     private var recTimerJob: Job? = null
     private var zebraEnabled = false
+    private var histogramEnabled = false
+    private var audioEnabled = true
+    private var compareEnabled = false
+    private var afLocked = false
     private var pendingUpdate: GitHubUpdater.UpdateInfo? = null
     private var activeLenses: List<CinemaCameraController.PhysicalLens> = emptyList()
     private var activeLensIdx = 0
@@ -137,8 +150,8 @@ class MainActivity : AppCompatActivity() {
             val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
             b.topTelemetryBar.updatePadding(
                 top = topBars.top + dp(6),
-                left = topBars.left + dp(10),
-                right = topBars.right + dp(10)
+                left = topBars.left + dp(12),
+                right = topBars.right + dp(12)
             )
             b.bottomDeck.updatePadding(
                 bottom = navBars.bottom,
@@ -165,7 +178,9 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onHistogramSample = { l, r, g, bl ->
-                b.liveHistogram.updateBins(l, r, g, bl)
+                if (histogramEnabled) {
+                    b.liveHistogram.updateBins(l, r, g, bl)
+                }
             }
         )
 
@@ -175,14 +190,17 @@ class MainActivity : AppCompatActivity() {
                     activeLenses = lenses
                     activeLensIdx = activeIndex
                     rebuildLensCapsule()
+                    updateFormatPill()
+                    rebuildFormatPopover()
                 }
             }
 
             override fun onTelemetry(iso: Int, shutterNs: Long, actualFps: Int) {
                 runOnUiThread {
-                    val denom = (1_000_000_000.0 / shutterNs.coerceAtLeast(1L)).roundToInt().coerceAtLeast(1)
-                    b.telemetryReadout.text = "ISO $iso · 1/${denom}s"
-                    b.pillFps.text = "$actualFps FPS"
+                    lastLiveIso = iso
+                    lastLiveShutterNs = shutterNs
+                    updateFormatPill(actualFps)
+                    updateScrubberReadout()
                 }
             }
 
@@ -194,6 +212,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         setupTopBar()
+        setupScrubber()
         setupViewfinderGestures()
         setupBottomDeck()
         setupBackNavigation()
@@ -202,102 +221,319 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupTopBar() {
-        b.pillFps.setOnClickListener { view ->
+        updateFormatPill()
+        b.pillFormat.setOnClickListener { view ->
             haptic(view)
-            val lens = activeLenses.getOrNull(activeLensIdx)
-            val choices = lens?.supportedFps ?: listOf(24, 30, 60)
-            val cur = cameraController.currentConfig().targetFps
-            val next = choices[(choices.indexOf(cur) + 1) % choices.size]
-            cameraController.updateConfig { it.copy(targetFps = next) }
-            b.pillFps.text = "$next FPS"
+            val show = b.formatPopover.visibility != View.VISIBLE
+            b.overflowDrawer.visibility = View.GONE
+            if (show) rebuildFormatPopover()
+            b.formatPopover.visibility = if (show) View.VISIBLE else View.GONE
         }
 
-        b.pillRes.setOnClickListener { view ->
+        b.btnOverflow.setOnClickListener { view ->
             haptic(view)
-            val next4k = !cameraController.currentConfig().use4k
-            cameraController.updateConfig { it.copy(use4k = next4k) }
-            b.pillRes.text = if (next4k) "4K" else "1080P"
-        }
-
-        updateAspectPill()
-        b.pillAspect.setOnClickListener { view ->
-            haptic(view)
-            val gates = AspectGate.entries
-            val next = gates[(activePreset.aspectGate.ordinal + 1) % gates.size]
-            updateActivePreset(pushUndo = true) { it.copy(aspectGate = next) }
-            persistActivePreset()
-            updateAspectPill()
-            if (dockState == DockState.PRESET_EDITOR && activeTab == EditorTab.MOTION) {
-                renderTabContent()
-            }
-        }
-
-        b.pillShutterLock.setOnClickListener { view ->
-            haptic(view)
-            val next = !cameraController.currentConfig().shutter180Lock
-            cameraController.updateConfig { it.copy(shutter180Lock = next, manualShutterNs = null, manualIso = null) }
-            b.pillShutterLock.text = if (next) getString(R.string.badge_180) else getString(R.string.badge_auto)
-            b.pillShutterLock.setTextColor(if (next) AMBER else WHITE)
+            val show = b.overflowDrawer.visibility != View.VISIBLE
+            b.formatPopover.visibility = View.GONE
+            b.overflowDrawer.visibility = if (show) View.VISIBLE else View.GONE
         }
 
         val toggleZebra = { view: View ->
             haptic(view)
             zebraEnabled = !zebraEnabled
             renderer.setShowZebra(zebraEnabled)
-            b.pillZebra.setTextColor(if (zebraEnabled) AMBER else WHITE)
+            b.drawerZebra.setTextColor(if (zebraEnabled) AMBER else WHITE)
+            b.drawerZebra.text = if (zebraEnabled) "Zebra: ON" else "Zebra"
         }
-        b.pillZebra.setOnClickListener(toggleZebra)
+        b.drawerZebra.setOnClickListener(toggleZebra)
         b.liveHistogram.onClippingTriangleTapped = { toggleZebra(b.liveHistogram) }
 
-        b.btnTopLut.setOnClickListener { launchLutPicker(it) }
+        b.drawerHistogram.setOnClickListener { view ->
+            haptic(view)
+            histogramEnabled = !histogramEnabled
+            b.liveHistogram.visibility = if (histogramEnabled) View.VISIBLE else View.GONE
+            b.drawerHistogram.setTextColor(if (histogramEnabled) AMBER else WHITE)
+            b.drawerHistogram.text = if (histogramEnabled) "Histogram: ON" else "Histogram"
+        }
+
+        b.drawerAudio.setOnClickListener { view ->
+            haptic(view)
+            audioEnabled = !audioEnabled
+            b.drawerAudio.setTextColor(if (audioEnabled) AMBER else WHITE)
+            b.drawerAudio.text = if (audioEnabled) "Audio: ON" else "Audio: OFF"
+        }
+
+        b.drawerCompare.setOnClickListener { view ->
+            haptic(view)
+            compareEnabled = !compareEnabled
+            renderer.setBeforeAfter(compareEnabled)
+            b.originalBadge.visibility = if (compareEnabled) View.VISIBLE else View.GONE
+            b.drawerCompare.setTextColor(if (compareEnabled) AMBER else WHITE)
+            b.drawerCompare.text = if (compareEnabled) "RAW Compare: ON" else "Before / After"
+        }
+
         b.btnDockLut.setOnClickListener { launchLutPicker(it) }
 
         b.btnUpdateBadge.setOnClickListener { view ->
             haptic(view)
-            val info = pendingUpdate
-            if (info == null) {
-                Toast.makeText(this, "Up to date (${BuildConfig.VERSION_NAME})", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, "Downloading build ${info.remoteVersionCode}...", Toast.LENGTH_SHORT).show()
-                lifecycleScope.launch {
-                    GitHubUpdater.downloadAndInstall(this@MainActivity, info)
-                        .onFailure { Toast.makeText(this@MainActivity, "Update failed: ${it.message}", Toast.LENGTH_LONG).show() }
-                }
+            val info = pendingUpdate ?: return@setOnClickListener
+            Toast.makeText(this, "Downloading build ${info.remoteVersionCode}...", Toast.LENGTH_SHORT).show()
+            lifecycleScope.launch {
+                GitHubUpdater.downloadAndInstall(this@MainActivity, info)
+                    .onFailure { Toast.makeText(this@MainActivity, "Update failed: ${it.message}", Toast.LENGTH_LONG).show() }
             }
+        }
+    }
+
+    private fun updateFormatPill(fpsOverride: Int? = null) {
+        val cfg = cameraController.currentConfig()
+        val fps = fpsOverride ?: cfg.targetFps
+        val res = if (cfg.use4k) "4K" else "1080P"
+        val gate = activePreset.aspectGate
+        b.pillFormat.text = if (gate == AspectGate.FULL_16_9) {
+            "$fps FPS · $res"
+        } else {
+            "$fps FPS · $res · ${gate.label}"
+        }
+        b.pillFormat.setTextColor(if (gate != AspectGate.FULL_16_9) AMBER else WHITE)
+    }
+
+    private fun rebuildFormatPopover() {
+        val cfg = cameraController.currentConfig()
+        val lens = activeLenses.getOrNull(activeLensIdx)
+        val fpsChoices = lens?.supportedFps ?: listOf(24, 30, 60)
+
+        b.popoverFpsRow.removeAllViews()
+        fpsChoices.forEach { fps ->
+            b.popoverFpsRow.addView(makePopoverChip("$fps FPS", cfg.targetFps == fps) {
+                cameraController.updateConfig { it.copy(targetFps = fps) }
+                updateFormatPill(fps)
+                updateScrubberReadout()
+                rebuildFormatPopover()
+            })
+        }
+
+        b.popoverResRow.removeAllViews()
+        listOf(false to "1080P", true to "4K").forEach { (use4k, label) ->
+            b.popoverResRow.addView(makePopoverChip(label, cfg.use4k == use4k) {
+                cameraController.updateConfig { it.copy(use4k = use4k) }
+                updateFormatPill()
+                rebuildFormatPopover()
+            })
+        }
+
+        b.popoverAspectRow.removeAllViews()
+        AspectGate.entries.forEach { gate ->
+            b.popoverAspectRow.addView(makePopoverChip(gate.label, activePreset.aspectGate == gate) {
+                updateActivePreset(pushUndo = true) { it.copy(aspectGate = gate) }
+                persistActivePreset()
+                rebuildFormatPopover()
+                if (dockState == DockState.PRESET_EDITOR && activeTab == EditorTab.MOTION) {
+                    renderTabContent()
+                }
+            })
+        }
+    }
+
+    private fun makePopoverChip(label: String, active: Boolean, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 11f
+            gravity = Gravity.CENTER
+            minHeight = dp(34)
+            fontFeatureSettings = "tnum"
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setTextColor(if (active) Color.BLACK else WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor(if (active) AMBER else 0xFF2C2C2E.toInt())
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            }
+            setOnClickListener {
+                haptic(it)
+                onClick()
+            }
+        }
+    }
+
+    private fun setupScrubber() {
+        b.pillModeEv.setOnClickListener { view ->
+            haptic(view)
+            scrubberMode = ScrubberMode.EV
+            configureScrubberForMode()
+        }
+        b.pillModeShutter.setOnClickListener { view ->
+            haptic(view)
+            scrubberMode = ScrubberMode.SHUTTER
+            configureScrubberForMode()
+        }
+
+        b.exposureScrubber.onIndexChanged = { idx, fromUser ->
+            if (fromUser) {
+                if (scrubberMode == ScrubberMode.EV) {
+                    if (isManualExposureActive()) {
+                        selectedIsoIdx = idx.coerceIn(ISO_STOPS.indices)
+                        val iso = ISO_STOPS[selectedIsoIdx]
+                        cameraController.updateConfig { it.copy(manualIso = iso) }
+                    } else {
+                        val evRange = cameraController.getEvRange()
+                        val step = evRange.lower + idx
+                        cameraController.updateConfig { it.copy(evCompSteps = step) }
+                    }
+                } else {
+                    selectedShutterIdx = idx.coerceIn(SHUTTER_STOPS.indices)
+                    val stop = SHUTTER_STOPS[selectedShutterIdx]
+                    when (stop.label) {
+                        "AUTO" -> cameraController.updateConfig {
+                            it.copy(shutter180Lock = false, manualShutterNs = null, manualIso = null)
+                        }
+                        "180°" -> cameraController.updateConfig {
+                            it.copy(shutter180Lock = true, manualShutterNs = null)
+                        }
+                        else -> {
+                            val denom = stop.denom ?: 48
+                            val expNs = 1_000_000_000L / denom.toLong()
+                            cameraController.updateConfig {
+                                it.copy(shutter180Lock = false, manualShutterNs = expNs)
+                            }
+                        }
+                    }
+                }
+                updateScrubberReadout()
+            }
+        }
+
+        configureScrubberForMode()
+    }
+
+    private fun isManualExposureActive(): Boolean {
+        val cfg = cameraController.currentConfig()
+        return cfg.shutter180Lock || cfg.manualShutterNs != null
+    }
+
+    private fun configureScrubberForMode() {
+        val isEv = scrubberMode == ScrubberMode.EV
+        b.pillModeEv.setTextColor(if (isEv) AMBER else WHITE)
+        b.pillModeShutter.setTextColor(if (!isEv) AMBER else WHITE)
+
+        if (isEv) {
+            if (isManualExposureActive()) {
+                b.exposureScrubber.configure(
+                    count = ISO_STOPS.size,
+                    selected = selectedIsoIdx,
+                    defaultIdx = 2,
+                    majorStep = 2
+                )
+            } else {
+                val range = cameraController.getEvRange()
+                val count = (range.upper - range.lower + 1).coerceAtLeast(3)
+                val defaultIdx = (0 - range.lower).coerceIn(0, count - 1)
+                val curIdx = (cameraController.currentConfig().evCompSteps - range.lower).coerceIn(0, count - 1)
+                b.exposureScrubber.configure(
+                    count = count,
+                    selected = curIdx,
+                    defaultIdx = defaultIdx,
+                    majorStep = 3
+                )
+            }
+        } else {
+            b.exposureScrubber.configure(
+                count = SHUTTER_STOPS.size,
+                selected = selectedShutterIdx,
+                defaultIdx = 1, // 180°
+                majorStep = 2
+            )
+        }
+        updateScrubberReadout()
+    }
+
+    private fun updateScrubberReadout() {
+        val cfg = cameraController.currentConfig()
+        val evVal = cfg.evCompSteps * cameraController.getEvStepSize()
+        val evLabel = if (evVal > 0.01f) String.format(Locale.US, "EV +%.1f", evVal)
+        else if (evVal < -0.01f) String.format(Locale.US, "EV %.1f", evVal)
+        else "EV 0.0"
+
+        val stop = SHUTTER_STOPS.getOrNull(selectedShutterIdx) ?: SHUTTER_STOPS[1]
+        val ssLabel = when (stop.label) {
+            "AUTO" -> {
+                val denom = (1_000_000_000.0 / lastLiveShutterNs.coerceAtLeast(1L)).roundToInt().coerceAtLeast(1)
+                "SS 1/${denom}s · AUTO"
+            }
+            "180°" -> "SS 1/${cfg.targetFps * 2}s · 180°"
+            else -> "SS ${stop.label}s"
+        }
+
+        b.pillModeEv.text = if (isManualExposureActive()) {
+            "ISO ${cfg.manualIso ?: lastLiveIso}"
+        } else {
+            evLabel
+        }
+        b.pillModeShutter.text = ssLabel
+
+        if (scrubberMode == ScrubberMode.EV) {
+            if (isManualExposureActive()) {
+                b.scrubberReadout.text = "ISO ${cfg.manualIso ?: lastLiveIso}"
+                b.scrubberReadout.setTextColor(AMBER)
+            } else {
+                b.scrubberReadout.text = evLabel
+                b.scrubberReadout.setTextColor(if (cfg.evCompSteps != 0) AMBER else WHITE)
+            }
+        } else {
+            b.scrubberReadout.text = ssLabel
+            b.scrubberReadout.setTextColor(if (stop.label != "AUTO") AMBER else WHITE)
         }
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupViewfinderGestures() {
         var downTime = 0L
-        var holdTriggered = false
-        val holdRunnable = Runnable {
-            holdTriggered = true
-            renderer.setBeforeAfter(true)
-            b.originalBadge.visibility = View.VISIBLE
+        var downX = 0f
+        var downY = 0f
+        var longPressTriggered = false
+        val lockRunnable = Runnable {
+            longPressTriggered = true
+            afLocked = true
+            val nx = (downX / b.viewfinderSurface.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+            val ny = (downY / b.viewfinderSurface.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+            b.afLockBadge.visibility = View.VISIBLE
+            showFocusReticle(downX, downY, doublePulse = true)
+            cameraController.setAeAfLocked(true, nx, ny)
             b.viewfinderSurface.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         }
 
         b.viewfinderSurface.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    holdTriggered = false
+                    // Dismiss open popovers on viewfinder tap
+                    b.formatPopover.visibility = View.GONE
+                    b.overflowDrawer.visibility = View.GONE
+                    longPressTriggered = false
                     downTime = SystemClock.elapsedRealtime()
-                    v.postDelayed(holdRunnable, 280L)
+                    downX = ev.x
+                    downY = ev.y
+                    v.postDelayed(lockRunnable, 500L)
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    v.removeCallbacks(holdRunnable)
-                    if (holdTriggered) {
-                        renderer.setBeforeAfter(false)
-                        b.originalBadge.visibility = View.GONE
-                    } else if (ev.actionMasked == MotionEvent.ACTION_UP &&
-                        SystemClock.elapsedRealtime() - downTime < 280L
+                    v.removeCallbacks(lockRunnable)
+                    if (!longPressTriggered && ev.actionMasked == MotionEvent.ACTION_UP &&
+                        SystemClock.elapsedRealtime() - downTime < 500L
                     ) {
                         val nx = (ev.x / v.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                         val ny = (ev.y / v.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        showFocusReticle(ev.x, ev.y)
-                        cameraController.triggerFocusAndMeter(nx, ny)
+                        if (afLocked) {
+                            afLocked = false
+                            b.afLockBadge.visibility = View.GONE
+                            cameraController.setAeAfLocked(false)
+                            showFocusReticle(ev.x, ev.y, doublePulse = false)
+                        } else {
+                            showFocusReticle(ev.x, ev.y, doublePulse = false)
+                            cameraController.triggerFocusAndMeter(nx, ny)
+                        }
+                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     }
                     true
                 }
@@ -332,7 +568,7 @@ class MainActivity : AppCompatActivity() {
                 redoStack.clear()
                 uploadCurrentLut()
                 renderer.setParams(activePreset)
-                updateAspectPill()
+                updateFormatPill()
                 presetAdapter.submit(presets, activePreset.id)
             },
             onTapActive = {
@@ -521,8 +757,11 @@ class MainActivity : AppCompatActivity() {
             EditorTab.EFFECTS -> {
                 addParamRow("Halation", p.halation, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(halation = v) } }
                 addParamRow("Bloom", p.bloom, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(bloom = v) } }
+                addParamRow("Highlight Rolloff", p.highlightRolloff, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(highlightRolloff = v) } }
                 addParamRow("Grain", p.grain, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(grain = v) } }
                 addParamRow("Grain Size", p.grainSize, 0f, 1f, 0.5f) { v -> updateActivePreset(false) { it.copy(grainSize = v) } }
+                addParamRow("Color Grain", p.colorGrain, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(colorGrain = v) } }
+                addParamRow("Light Leak", p.lightLeak, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(lightLeak = v) } }
                 addParamRow("Fade", p.fade, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(fade = v) } }
                 addParamRow("Vignette", p.vignette, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(vignette = v) } }
             }
@@ -532,6 +771,7 @@ class MainActivity : AppCompatActivity() {
             }
             EditorTab.OPTICS -> {
                 addParamRow("Chroma Aberration", p.chromaAberration, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(chromaAberration = v) } }
+                addParamRow("Lens Softness", p.lensSoftness, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(lensSoftness = v) } }
                 addParamRow("Vignette", p.vignette, 0f, 1f, 0f) { v -> updateActivePreset(false) { it.copy(vignette = v) } }
             }
             EditorTab.CALIB -> {
@@ -737,15 +977,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun setDockState(state: DockState) {
         dockState = state
+        b.formatPopover.visibility = View.GONE
+        b.overflowDrawer.visibility = View.GONE
         if (state == DockState.CAMERA) {
             b.editorDeck.visibility = View.GONE
             b.cameraDeck.visibility = View.VISIBLE
             b.lensCapsule.visibility = View.VISIBLE
+            b.scrubberStack.visibility = View.VISIBLE
             presetAdapter.submit(presets, activePreset.id)
         } else {
             b.editorPresetName.setText(activePreset.name)
             b.cameraDeck.visibility = View.GONE
             b.lensCapsule.visibility = View.GONE
+            b.scrubberStack.visibility = View.GONE
             b.editorDeck.visibility = View.VISIBLE
             renderTabContent()
         }
@@ -775,13 +1019,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startRecording() {
+        b.formatPopover.visibility = View.GONE
+        b.overflowDrawer.visibility = View.GONE
         val rawSize = cameraController.activeSize()
         val sensorDeg = cameraController.sensorOrientationDeg()
         val isRotated = sensorDeg == 90 || sensorDeg == 270
         val recWidth = if (isRotated) minOf(rawSize.width, rawSize.height) else maxOf(rawSize.width, rawSize.height)
         val recHeight = if (isRotated) maxOf(rawSize.width, rawSize.height) else minOf(rawSize.width, rawSize.height)
         val fps = cameraController.currentConfig().targetFps
-        val hasAudio = hasPermission(Manifest.permission.RECORD_AUDIO)
+        val hasAudio = audioEnabled && hasPermission(Manifest.permission.RECORD_AUDIO)
         val session = recorder.start(
             width = recWidth,
             height = recHeight,
@@ -828,7 +1074,7 @@ class MainActivity : AppCompatActivity() {
             setStroke(dp(3), if (recording) RECORD_RED else WHITE)
         }
         val size = if (recording) dp(30) else dp(58)
-        b.shutterInner.layoutParams = (b.shutterInner.layoutParams).apply {
+        b.shutterInner.layoutParams = b.shutterInner.layoutParams.apply {
             width = size
             height = size
         }
@@ -839,8 +1085,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showFocusReticle(x: Float, y: Float) {
-        val size = dp(64)
+    private fun showFocusReticle(x: Float, y: Float, doublePulse: Boolean) {
+        val size = dp(56)
+        b.focusReticle.animate().cancel()
         b.focusReticle.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             setStroke(dp(2), AMBER)
@@ -848,22 +1095,49 @@ class MainActivity : AppCompatActivity() {
         }
         b.focusReticle.x = x - size / 2f
         b.focusReticle.y = y - size / 2f
+        b.focusReticle.scaleX = 1.25f
+        b.focusReticle.scaleY = 1.25f
         b.focusReticle.alpha = 1f
         b.focusReticle.visibility = View.VISIBLE
-        b.focusReticle.animate().alpha(0f).setStartDelay(650L).setDuration(250L)
-            .withEndAction { b.focusReticle.visibility = View.GONE }.start()
+
+        if (doublePulse) {
+            b.focusReticle.animate()
+                .scaleX(1f).scaleY(1f).setDuration(120L)
+                .withEndAction {
+                    b.focusReticle.animate().scaleX(1.12f).scaleY(1.12f).setDuration(90L)
+                        .withEndAction {
+                            b.focusReticle.animate().scaleX(1f).scaleY(1f).setDuration(90L)
+                                .withEndAction {
+                                    b.focusReticle.animate().alpha(0.3f).setStartDelay(1200L).setDuration(250L).start()
+                                }.start()
+                        }.start()
+                }.start()
+        } else {
+            b.focusReticle.animate()
+                .scaleX(1f).scaleY(1f).setDuration(140L)
+                .withEndAction {
+                    b.focusReticle.animate().alpha(0.3f).setStartDelay(1500L).setDuration(250L).start()
+                }.start()
+        }
     }
 
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (dockState == DockState.PRESET_EDITOR) {
-                    clearKeyboard()
-                    persistActivePreset()
-                    setDockState(DockState.CAMERA)
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
+                when {
+                    b.formatPopover.visibility == View.VISIBLE || b.overflowDrawer.visibility == View.VISIBLE -> {
+                        b.formatPopover.visibility = View.GONE
+                        b.overflowDrawer.visibility = View.GONE
+                    }
+                    dockState == DockState.PRESET_EDITOR -> {
+                        clearKeyboard()
+                        persistActivePreset()
+                        setDockState(DockState.CAMERA)
+                    }
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
                 }
             }
         })
@@ -875,23 +1149,17 @@ class MainActivity : AppCompatActivity() {
         redoStack.clear()
     }
 
-    private fun updateAspectPill() {
-        val gate = activePreset.aspectGate
-        b.pillAspect.text = gate.label
-        b.pillAspect.setTextColor(if (gate != AspectGate.FULL_16_9) AMBER else WHITE)
-    }
-
     private fun updateActivePreset(pushUndo: Boolean, transform: (CinemaLookParams) -> CinemaLookParams) {
         if (pushUndo) pushUndoSnapshot()
         activePreset = transform(activePreset)
         renderer.setParams(activePreset)
-        updateAspectPill()
+        updateFormatPill()
     }
 
     private fun syncAfterPresetChange() {
         uploadCurrentLut()
         renderer.setParams(activePreset)
-        updateAspectPill()
+        updateFormatPill()
         b.editorPresetName.setText(activePreset.name)
         renderTabContent()
     }
@@ -917,7 +1185,7 @@ class MainActivity : AppCompatActivity() {
             val info = GitHubUpdater.checkForUpdate()
             if (info != null) {
                 pendingUpdate = info
-                b.btnUpdateBadge.setTextColor(AMBER)
+                b.btnUpdateBadge.visibility = View.VISIBLE
                 b.btnUpdateBadge.text = "↑${info.remoteVersionCode}"
             }
         }
@@ -965,5 +1233,21 @@ class MainActivity : AppCompatActivity() {
         private const val RECORD_RED = 0xFFFF3B30.toInt()
         private const val WHITE = 0xFFFFFFFF.toInt()
         private const val SECONDARY = 0xFFA1A1A6.toInt()
+
+        private val SHUTTER_STOPS = listOf(
+            ShutterStop("AUTO", null),
+            ShutterStop("180°", null),
+            ShutterStop("1/24", 24),
+            ShutterStop("1/48", 48),
+            ShutterStop("1/50", 50),
+            ShutterStop("1/60", 60),
+            ShutterStop("1/100", 100),
+            ShutterStop("1/120", 120),
+            ShutterStop("1/250", 250),
+            ShutterStop("1/500", 500),
+            ShutterStop("1/1000", 1000)
+        )
+
+        private val ISO_STOPS = listOf(50, 100, 200, 400, 800, 1600, 3200)
     }
 }

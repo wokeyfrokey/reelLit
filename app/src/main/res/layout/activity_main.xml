@@ -16,41 +16,57 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
-    <!-- Focus / AE reticle -->
+    <!-- Focus / AE reticle (56dp amber square) -->
     <View
         android:id="@+id/focusReticle"
-        android:layout_width="64dp"
-        android:layout_height="64dp"
+        android:layout_width="56dp"
+        android:layout_height="56dp"
         android:visibility="gone"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
-    <!-- ORIGINAL pill shown during press-and-hold Before/After bypass -->
+    <!-- [AF·L] Lock Pill shown when AF/AE is locked via long-press -->
     <TextView
-        android:id="@+id/originalBadge"
+        android:id="@+id/afLockBadge"
         style="@style/ReelLits.CapsulePill"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
-        android:background="@color/surface_capsule"
-        android:text="@string/badge_original"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/bg_capsule_pill"
+        android:text="AF·L"
         android:textColor="@color/accent_primary"
         android:visibility="gone"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toBottomOf="@id/topTelemetryBar" />
 
-    <!-- Live compact RGB + Luma histogram -->
+    <!-- ORIGINAL pill shown during Before/After bypass -->
+    <TextView
+        android:id="@+id/originalBadge"
+        style="@style/ReelLits.CapsulePill"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/bg_capsule_pill"
+        android:text="@string/badge_original"
+        android:textColor="@color/accent_primary"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/afLockBadge" />
+
+    <!-- Live compact RGB + Luma histogram (toggled via ••• overflow drawer) -->
     <com.reellits.app.ui.views.LiveHistogramView
         android:id="@+id/liveHistogram"
         android:layout_width="112dp"
         android:layout_height="52dp"
-        android:layout_marginEnd="12dp"
+        android:layout_marginStart="12dp"
         android:layout_marginTop="8dp"
-        app:layout_constraintEnd_toEndOf="parent"
+        android:visibility="gone"
+        app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toBottomOf="@id/topTelemetryBar" />
 
-    <!-- Top Telemetry Bar -->
+    <!-- Ultra-clean 3-zone Top Telemetry Bar -->
     <LinearLayout
         android:id="@+id/topTelemetryBar"
         android:layout_width="0dp"
@@ -58,101 +74,208 @@
         android:background="@color/bg_canvas"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingStart="10dp"
-        android:paddingEnd="10dp"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
         android:paddingTop="8dp"
         android:paddingBottom="8dp"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent">
 
+        <!-- Left: Combined Format Pill -->
         <TextView
-            android:id="@+id/pillFps"
+            android:id="@+id/pillFormat"
             style="@style/ReelLits.CapsulePill"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:minWidth="44dp"
-            android:text="24 FPS" />
-
-        <TextView
-            android:id="@+id/pillRes"
-            style="@style/ReelLits.CapsulePill"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:text="1080P" />
-
-        <TextView
-            android:id="@+id/pillAspect"
-            style="@style/ReelLits.CapsulePill"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
+            android:layout_height="34dp"
             android:background="@drawable/bg_capsule_pill"
             android:minWidth="44dp"
-            android:text="16:9" />
+            android:text="24 FPS · 1080P" />
 
-        <TextView
-            android:id="@+id/pillShutterLock"
-            style="@style/ReelLits.CapsulePill"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:text="@string/badge_180"
-            android:textColor="@color/accent_primary" />
-
-        <TextView
-            android:id="@+id/pillZebra"
-            style="@style/ReelLits.CapsulePill"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:text="@string/badge_zebra" />
-
-        <LinearLayout
+        <!-- Center: Recording timer ONLY (blank while idle) -->
+        <FrameLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:gravity="center"
-            android:orientation="vertical">
-
-            <TextView
-                android:id="@+id/telemetryReadout"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:fontFeatureSettings="tnum"
-                android:text="ISO 100 · 1/48s"
-                android:textColor="@color/text_primary"
-                android:textSize="11sp"
-                android:textStyle="bold" />
+            android:layout_weight="1">
 
             <TextView
                 android:id="@+id/recTimer"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:layout_gravity="center"
                 android:fontFeatureSettings="tnum"
                 android:text="● 00:00"
                 android:textColor="@color/accent_record"
-                android:textSize="11sp"
+                android:textSize="13sp"
                 android:textStyle="bold"
                 android:visibility="gone" />
-        </LinearLayout>
+        </FrameLayout>
 
+        <!-- Right: Overflow (•••) & conditional Updater (UPD) -->
         <TextView
-            android:id="@+id/btnTopLut"
+            android:id="@+id/btnOverflow"
             style="@style/ReelLits.CapsulePill"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="@string/action_import_lut" />
+            android:layout_width="44dp"
+            android:layout_height="34dp"
+            android:background="@drawable/bg_capsule_pill"
+            android:text="•••" />
 
         <TextView
             android:id="@+id/btnUpdateBadge"
             style="@style/ReelLits.CapsulePill"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
+            android:layout_height="34dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_capsule_pill"
             android:text="@string/action_update"
-            android:textColor="@color/text_secondary" />
+            android:textColor="@color/accent_primary"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- Inline Format Popover (FPS / Resolution / Aspect Ratio) -->
+    <LinearLayout
+        android:id="@+id/formatPopover"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="12dp"
+        android:layout_marginEnd="12dp"
+        android:layout_marginTop="6dp"
+        android:background="@drawable/bg_card"
+        android:orientation="vertical"
+        android:padding="12dp"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/topTelemetryBar">
+
+        <LinearLayout
+            android:id="@+id/popoverFpsRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal" />
+
+        <LinearLayout
+            android:id="@+id/popoverResRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal" />
+
+        <LinearLayout
+            android:id="@+id/popoverAspectRow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal" />
+    </LinearLayout>
+
+    <!-- Slim Quick-Drawer toggled by ••• (Zebra, Histogram, Audio, RAW Compare) -->
+    <LinearLayout
+        android:id="@+id/overflowDrawer"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="12dp"
+        android:layout_marginTop="6dp"
+        android:background="@drawable/bg_card"
+        android:orientation="vertical"
+        android:padding="8dp"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/topTelemetryBar">
+
+        <TextView
+            android:id="@+id/drawerZebra"
+            style="@style/ReelLits.CapsulePill"
+            android:layout_width="136dp"
+            android:layout_height="38dp"
+            android:gravity="center_vertical|start"
+            android:text="Zebra" />
+
+        <TextView
+            android:id="@+id/drawerHistogram"
+            style="@style/ReelLits.CapsulePill"
+            android:layout_width="136dp"
+            android:layout_height="38dp"
+            android:gravity="center_vertical|start"
+            android:text="Histogram" />
+
+        <TextView
+            android:id="@+id/drawerAudio"
+            style="@style/ReelLits.CapsulePill"
+            android:layout_width="136dp"
+            android:layout_height="38dp"
+            android:gravity="center_vertical|start"
+            android:text="Audio: ON"
+            android:textColor="@color/accent_primary" />
+
+        <TextView
+            android:id="@+id/drawerCompare"
+            style="@style/ReelLits.CapsulePill"
+            android:layout_width="136dp"
+            android:layout_height="38dp"
+            android:gravity="center_vertical|start"
+            android:text="Before / After" />
+    </LinearLayout>
+
+    <!-- Persistent Horizontal EV / Shutter Scrubber Stack -->
+    <LinearLayout
+        android:id="@+id/scrubberStack"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="6dp"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        app:layout_constraintBottom_toTopOf="@id/lensCapsule"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
+
+        <TextView
+            android:id="@+id/scrubberReadout"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFeatureSettings="tnum"
+            android:text="EV 0.0"
+            android:textColor="@color/text_primary"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <com.reellits.app.ui.views.ExposureScrubberView
+            android:id="@+id/exposureScrubber"
+            android:layout_width="match_parent"
+            android:layout_height="34dp"
+            android:layout_marginTop="2dp" />
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/pillModeEv"
+                style="@style/ReelLits.CapsulePill"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:background="@drawable/bg_capsule_pill"
+                android:minWidth="76dp"
+                android:text="EV 0.0"
+                android:textColor="@color/accent_primary"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/pillModeShutter"
+                style="@style/ReelLits.CapsulePill"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_capsule_pill"
+                android:minWidth="104dp"
+                android:text="SS 1/48s · 180°"
+                android:textSize="11sp" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- Floating Lens Switcher Capsule -->
@@ -161,7 +284,7 @@
         android:layout_width="wrap_content"
         android:layout_height="40dp"
         android:layout_marginBottom="10dp"
-        android:background="@color/surface_capsule"
+        android:background="@drawable/bg_capsule_pill"
         android:gravity="center"
         android:orientation="horizontal"
         android:paddingStart="6dp"
@@ -265,11 +388,11 @@
                     android:layout_width="0dp"
                     android:layout_height="36dp"
                     android:layout_weight="1"
-                    android:background="@color/surface_control"
+                    android:background="@drawable/bg_pill_control"
                     android:hint="Preset name"
                     android:imeOptions="actionDone"
-                    android:paddingStart="10dp"
-                    android:paddingEnd="10dp"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
                     android:singleLine="true"
                     android:textColor="@color/text_primary"
                     android:textColorHint="@color/text_secondary"

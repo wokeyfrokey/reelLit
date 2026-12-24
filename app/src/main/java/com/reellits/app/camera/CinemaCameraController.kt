@@ -72,9 +72,16 @@ class CinemaCameraController(
 
     private var logicalCameraId: String = "0"
     private var evStepSize: Float = 1f / 3f
+    private var evRange: Range<Int> = Range(-6, 6)
     private var isoRange: Range<Int> = Range(50, 3200)
     private var exposureRange: Range<Long> = Range(100_000L, 1_000_000_000L / 10L)
     private var sensorOrientation: Int = 90
+    @Volatile private var aeAfLocked: Boolean = false
+
+    fun getEvRange(): Range<Int> = evRange
+    fun getEvStepSize(): Float = evStepSize
+    fun getIsoRange(): Range<Int> = isoRange
+    fun isAeAfLocked(): Boolean = aeAfLocked
 
     fun start(texture: SurfaceTexture, initialConfig: Config = config) {
         stop()
@@ -148,6 +155,7 @@ class CinemaCameraController(
 
     fun triggerFocusAndMeter(normX: Float, normY: Float) {
         handler?.post {
+            aeAfLocked = false
             val session = captureSession ?: return@post
             val device = cameraDevice ?: return@post
             val chars = runCatching { cameraManager.getCameraCharacteristics(device.id) }.getOrNull() ?: return@post
@@ -177,6 +185,47 @@ class CinemaCameraController(
         }
     }
 
+    fun setAeAfLocked(locked: Boolean, normX: Float = 0.5f, normY: Float = 0.5f) {
+        handler?.post {
+            aeAfLocked = locked
+            val session = captureSession ?: return@post
+            val device = cameraDevice ?: return@post
+            if (!locked) {
+                runCatching {
+                    val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                        applyBaseSettings(this)
+                        set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                    }
+                    session.capture(req.build(), captureCallback, handler)
+                }
+                updateRepeatingRequest()
+                return@post
+            }
+            val chars = runCatching { cameraManager.getCameraCharacteristics(device.id) }.getOrNull() ?: return@post
+            val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
+            val cx = (normX.coerceIn(0f, 1f) * activeArray.width()).roundToInt()
+            val cy = (normY.coerceIn(0f, 1f) * activeArray.height()).roundToInt()
+            val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).roundToInt()
+            val rect = MeteringRectangle(
+                (cx - half).coerceIn(0, activeArray.width() - 1),
+                (cy - half).coerceIn(0, activeArray.height() - 1),
+                (half * 2).coerceAtMost(activeArray.width()),
+                (half * 2).coerceAtMost(activeArray.height()),
+                MeteringRectangle.METERING_WEIGHT_MAX - 1
+            )
+            runCatching {
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                    applyBaseSettings(this)
+                    set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+                    set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
+                    set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                }
+                session.capture(req.build(), captureCallback, handler)
+                updateRepeatingRequest()
+            }
+        }
+    }
+
     fun activeSize(): Size = if (config.use4k) Size(3840, 2160) else Size(1920, 1080)
     fun currentConfig(): Config = config
     fun sensorOrientationDeg(): Int = sensorOrientation
@@ -192,6 +241,9 @@ class CinemaCameraController(
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.let {
             evStepSize = it.toFloat()
+        }
+        chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.let {
+            evRange = it
         }
         chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { isoRange = it }
         chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { exposureRange = it }
@@ -366,7 +418,11 @@ class CinemaCameraController(
         // Clean HAL stream: disable synthetic sharpening & NR
         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
         builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
-        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        builder.set(
+            CaptureRequest.CONTROL_AF_MODE,
+            if (aeAfLocked) CaptureRequest.CONTROL_AF_MODE_AUTO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+        )
+        builder.set(CaptureRequest.CONTROL_AE_LOCK, aeAfLocked)
         builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
 
         val lens = lenses.getOrNull(activeLensIndex)
