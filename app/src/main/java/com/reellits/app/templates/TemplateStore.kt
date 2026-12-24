@@ -74,8 +74,8 @@ class TemplateStore(context: Context) {
             "raw_clean" -> base.copy(intensity = 0f)
             "8mm_home_reel" -> base.copy(
                 intensity = 0.85f, warmth = 0.22f, contrast = 0.15f, shadows = 0.12f,
-                fade = 0.28f, grain = 0.65f, grainSize = 0.72f, halation = 0.35f,
-                vignette = 0.45f, gateWeave = 0.35f, flicker = 0.30f,
+                fade = 0.17f, grain = 0.30f, grainSize = 0.72f, halation = 0.22f,
+                vignette = 0.32f, gateWeave = 0.35f, flicker = 0.30f,
                 reelCadence = com.reellits.app.core.ReelCadence.SUPER_8,
                 frameOffsetJitter = 0.40f, frameLineSlip = 0.20f,
                 lightLeakIntensity = 0.25f, lightLeakFrequency = 0.30f,
@@ -83,54 +83,54 @@ class TemplateStore(context: Context) {
             )
             "matinee_35" -> base.copy(
                 intensity = 0.90f, contrast = 0.18f, highlights = -0.15f, shadows = 0.10f,
-                warmth = 0.08f, grain = 0.30f, grainSize = 0.35f, halation = 0.22f,
-                vignette = 0.25f, gateWeave = 0.12f, aspectGate = AspectGate.ACADEMY_1_85
+                warmth = 0.08f, grain = 0.14f, grainSize = 0.35f, halation = 0.15f,
+                vignette = 0.18f, gateWeave = 0.12f, aspectGate = AspectGate.ACADEMY_1_85
             )
             "tungsten_800" -> base.copy(
                 intensity = 0.95f, warmth = -0.28f, tint = 0.08f, contrast = 0.20f,
-                blacks = -0.10f, halation = 0.60f, bloom = 0.25f, grain = 0.50f,
-                grainSize = 0.45f, vignette = 0.30f, aspectGate = AspectGate.SCOPE_2_39
+                blacks = -0.10f, halation = 0.38f, bloom = 0.22f, grain = 0.22f,
+                grainSize = 0.45f, vignette = 0.22f, aspectGate = AspectGate.SCOPE_2_39
             )
             "shoebox_94" -> base.copy(
                 intensity = 0.85f, warmth = 0.26f, tint = 0.06f, contrast = -0.08f,
-                fade = 0.32f, saturation = -0.10f, grain = 0.42f, grainSize = 0.50f,
-                vignette = 0.35f
+                fade = 0.20f, saturation = -0.10f, grain = 0.18f, grainSize = 0.50f,
+                vignette = 0.25f
             )
             "instant_matte" -> base.copy(
-                intensity = 0.80f, contrast = -0.15f, blacks = 0.18f, fade = 0.45f,
-                warmth = 0.10f, tint = -0.08f, grain = 0.28f, bloom = 0.18f,
-                vignette = 0.40f, aspectGate = AspectGate.SQUARE_1_1
+                intensity = 0.80f, contrast = -0.15f, blacks = 0.18f, fade = 0.26f,
+                warmth = 0.10f, tint = -0.08f, grain = 0.12f, bloom = 0.16f,
+                vignette = 0.28f, aspectGate = AspectGate.SQUARE_1_1
             )
             "sunlit_400" -> base.copy(
                 intensity = 0.88f, exposureEv = 0.15f, warmth = 0.18f, highlights = -0.12f,
-                shadows = 0.16f, vibrance = 0.18f, grain = 0.32f, grainSize = 0.38f,
-                halation = 0.20f, bloom = 0.15f
+                shadows = 0.16f, vibrance = 0.18f, grain = 0.14f, grainSize = 0.38f,
+                halation = 0.14f, bloom = 0.14f
             )
             "jade_transit" -> base.copy(
                 intensity = 0.90f, warmth = -0.12f, tint = -0.18f, contrast = 0.22f,
-                highlights = -0.10f, halation = 0.35f, grain = 0.36f, vignette = 0.28f,
+                highlights = -0.10f, halation = 0.24f, grain = 0.16f, vignette = 0.20f,
                 aspectGate = AspectGate.SCOPE_2_39
             )
             "neon_fluor" -> base.copy(
                 intensity = 0.92f, warmth = -0.15f, tint = -0.14f, contrast = 0.25f,
-                vibrance = 0.24f, halation = 0.55f, bloom = 0.35f, grain = 0.40f
+                vibrance = 0.24f, halation = 0.36f, bloom = 0.30f, grain = 0.18f
             )
             "cobalt_98" -> base.copy(
                 intensity = 0.85f, warmth = -0.22f, contrast = 0.14f, shadows = -0.08f,
-                fade = 0.15f, grain = 0.34f, vignette = 0.22f
+                fade = 0.10f, grain = 0.15f, vignette = 0.16f
             )
             "overpass_bleach" -> base.copy(
                 intensity = 0.90f, contrast = 0.38f, saturation = -0.45f, clarity = 0.25f,
-                blacks = -0.18f, grain = 0.45f, vignette = 0.35f
+                blacks = -0.18f, grain = 0.20f, vignette = 0.25f
             )
             "rust_coast" -> base.copy(
                 intensity = 0.88f, warmth = 0.24f, contrast = 0.16f, shadows = 0.08f,
-                vibrance = 0.12f, halation = 0.28f, grain = 0.38f, vignette = 0.26f
+                vibrance = 0.12f, halation = 0.19f, grain = 0.16f, vignette = 0.19f
             )
             "seaside_air" -> base.copy(
                 intensity = 0.80f, exposureEv = 0.20f, warmth = -0.06f, contrast = -0.10f,
-                highlights = 0.12f, shadows = 0.20f, fade = 0.18f, bloom = 0.22f,
-                grain = 0.22f
+                highlights = 0.12f, shadows = 0.20f, fade = 0.12f, bloom = 0.20f,
+                grain = 0.10f
             )
             else -> base
         }
@@ -138,7 +138,7 @@ class TemplateStore(context: Context) {
 
     companion object {
         private const val KEY_SEED_VERSION = "preset_seed_version"
-        private const val CURRENT_SEED_VERSION = 2
+        private const val CURRENT_SEED_VERSION = 3
 
         fun toJson(p: CinemaLookParams): JSONObject = JSONObject().apply {
             put("schema", 2)
