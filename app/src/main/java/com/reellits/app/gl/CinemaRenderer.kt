@@ -166,6 +166,7 @@ class CinemaRenderer(
     private val paramsRef = AtomicReference(CinemaLookParams())
     private val curveDirty = AtomicBoolean(true)
     private val pendingLut = AtomicReference<CubeLut?>(null)
+    private val lastUploadedLut = AtomicReference<CubeLut?>(null)
     private val showZebraFlag = AtomicBoolean(false)
     private val beforeAfterFlag = AtomicBoolean(false)
     private val compareSplitXRef = AtomicReference(-1f)
@@ -352,8 +353,16 @@ class CinemaRenderer(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
-        // Upload neutral identity 3D LUT (17^3 fallback) until caller uploads stock
-        uploadIdentityLut()
+        // ALWAYS upload 3D LUT and 256x1 RGBA Tone Curve on every new EGLContext
+        // (prevents uninitialized curve texture returning (0,0,0,1) -> solid blue screen).
+        lastTexUpdateNs = 0L
+        val activeLut = pendingLut.getAndSet(null) ?: lastUploadedLut.get()
+        if (activeLut != null) {
+            uploadLutTexture(activeLut)
+        } else {
+            uploadIdentityLut()
+        }
+        curveDirty.set(true)
         uploadCurveTextureIfDirty(paramsRef.get())
 
         // Compile shader programs & cache all uniform locations
@@ -738,12 +747,14 @@ class CinemaRenderer(
     }
 
     private fun uploadLutTexture(lut: CubeLut) {
+        lastUploadedLut.set(lut)
         val buf = ByteBuffer.allocateDirect(lut.data.size * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
                 put(lut.data)
                 position(0)
             }
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
         GLES30.glTexImage3D(
             GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB16F,
             lut.size, lut.size, lut.size, 0,
@@ -784,11 +795,16 @@ class CinemaRenderer(
         deleteBlurFbos()
         surfaceTexture?.release()
         surfaceTexture = null
-        if (oesTextureId != 0) GLES30.glDeleteTextures(3, intArrayOf(oesTextureId, lutTextureId, curveTextureId), 0)
-        if (blurProgram != 0) GLES30.glDeleteProgram(blurProgram)
-        if (compositeProgram != 0) GLES30.glDeleteProgram(compositeProgram)
-        if (vao != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
-        if (vbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(vbo), 0)
+        if (oesTextureId != 0) {
+            GLES30.glDeleteTextures(3, intArrayOf(oesTextureId, lutTextureId, curveTextureId), 0)
+            oesTextureId = 0; lutTextureId = 0; curveTextureId = 0
+        }
+        if (blurProgram != 0) { GLES30.glDeleteProgram(blurProgram); blurProgram = 0 }
+        if (compositeProgram != 0) { GLES30.glDeleteProgram(compositeProgram); compositeProgram = 0 }
+        if (vao != 0) { GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0); vao = 0 }
+        if (vbo != 0) { GLES30.glDeleteBuffers(1, intArrayOf(vbo), 0); vbo = 0 }
+        lastTexUpdateNs = 0L
+        curveDirty.set(true)
         if (viewfinderEglSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglDestroySurface(eglDisplay, viewfinderEglSurface)
             viewfinderEglSurface = EGL14.EGL_NO_SURFACE
