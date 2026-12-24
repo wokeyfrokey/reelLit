@@ -190,7 +190,7 @@ class FilmVideoRecorder(private val context: Context) {
         val rec = audioRecord ?: return
         val codec = audioEncoder ?: return
         val pcmBuf = ByteArray(2048)
-        val startNs = System.nanoTime()
+        var totalAudioSamples = 0L
 
         while (isRecording.get()) {
             val read = rec.read(pcmBuf, 0, pcmBuf.size)
@@ -201,14 +201,16 @@ class FilmVideoRecorder(private val context: Context) {
                 buf.clear()
                 val len = read.coerceAtMost(buf.remaining())
                 buf.put(pcmBuf, 0, len)
-                val ptsUs = (System.nanoTime() - startNs) / 1000L
-                codec.queueInputBuffer(inIdx, 0, len, ptsUs, 0)
+                val audioPtsUs = (totalAudioSamples * 1_000_000L) / SAMPLE_RATE.toLong()
+                codec.queueInputBuffer(inIdx, 0, len, audioPtsUs, 0)
+                totalAudioSamples += (len / 2L) // 16-bit mono PCM = 2 bytes per sample
             }
         }
         // Signal EOS to AAC encoder
         val inIdx = codec.dequeueInputBuffer(10_000)
         if (inIdx >= 0) {
-            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            val eosPtsUs = (totalAudioSamples * 1_000_000L) / SAMPLE_RATE.toLong()
+            codec.queueInputBuffer(inIdx, 0, 0, eosPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
         }
     }
 
@@ -219,6 +221,8 @@ class FilmVideoRecorder(private val context: Context) {
         val aInfo = MediaCodec.BufferInfo()
         var videoDone = false
         var audioDone = !hasAudio
+        var lastVideoPtsUs = -1L
+        var lastAudioPtsUs = -1L
 
         while (!videoDone || !audioDone) {
             if (!videoDone) {
@@ -241,6 +245,10 @@ class FilmVideoRecorder(private val context: Context) {
                             vInfo.size = 0
                         }
                         if (vInfo.size > 0 && buf != null && muxerStarted) {
+                            if (lastVideoPtsUs >= 0L && vInfo.presentationTimeUs <= lastVideoPtsUs) {
+                                vInfo.presentationTimeUs = lastVideoPtsUs + 1L
+                            }
+                            lastVideoPtsUs = vInfo.presentationTimeUs
                             buf.position(vInfo.offset)
                             buf.limit(vInfo.offset + vInfo.size)
                             muxer?.writeSampleData(videoTrackIndex, buf, vInfo)
@@ -273,6 +281,10 @@ class FilmVideoRecorder(private val context: Context) {
                             aInfo.size = 0
                         }
                         if (aInfo.size > 0 && buf != null && muxerStarted) {
+                            if (lastAudioPtsUs >= 0L && aInfo.presentationTimeUs <= lastAudioPtsUs) {
+                                aInfo.presentationTimeUs = lastAudioPtsUs + 1L
+                            }
+                            lastAudioPtsUs = aInfo.presentationTimeUs
                             buf.position(aInfo.offset)
                             buf.limit(aInfo.offset + aInfo.size)
                             muxer?.writeSampleData(audioTrackIndex, buf, aInfo)

@@ -166,6 +166,8 @@ class CinemaRenderer(
     private val beforeAfterFlag = AtomicBoolean(false)
     private val compareSplitXRef = AtomicReference(-1f)
     private val recordingActive = AtomicBoolean(false)
+    private var firstVideoPtsNs: Long = -1L
+    private var lastVideoPtsNs: Long = -1L
     private val startTimeMs = SystemClock.elapsedRealtime()
 
     private val frameAvailableRunnable = Runnable { renderFrame() }
@@ -217,12 +219,16 @@ class CinemaRenderer(
             val cfg = eglConfig ?: return@post
             val attrs = intArrayOf(EGL14.EGL_NONE)
             encoderEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg, surface, attrs, 0)
+            firstVideoPtsNs = -1L
+            lastVideoPtsNs = -1L
             recordingActive.set(encoderEglSurface != EGL14.EGL_NO_SURFACE)
         }
     }
 
     fun detachEncoderSurface() {
         recordingActive.set(false)
+        firstVideoPtsNs = -1L
+        lastVideoPtsNs = -1L
         glHandler?.post { detachEncoderSurfaceInternal() }
     }
 
@@ -461,7 +467,15 @@ class CinemaRenderer(
                 beforeAfter = 0f,
                 compareSplitX = -1f
             )
-            EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, frameTs)
+            if (firstVideoPtsNs < 0L) {
+                firstVideoPtsNs = frameTs
+            }
+            var relativePtsNs = (frameTs - firstVideoPtsNs).coerceAtLeast(0L)
+            if (lastVideoPtsNs >= 0L && relativePtsNs <= lastVideoPtsNs) {
+                relativePtsNs = lastVideoPtsNs + 1L
+            }
+            lastVideoPtsNs = relativePtsNs
+            EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, relativePtsNs)
             EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
             EGL14.eglMakeCurrent(eglDisplay, viewfinderEglSurface, viewfinderEglSurface, eglContext)
         }
