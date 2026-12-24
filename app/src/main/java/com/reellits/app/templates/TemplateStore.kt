@@ -18,17 +18,36 @@ import java.io.File
 class TemplateStore(context: Context) {
 
     private val storeFile = File(context.filesDir, "templates_v1.json")
+    private val prefs = context.getSharedPreferences("template_store", Context.MODE_PRIVATE)
 
     fun loadAll(): List<CinemaLookParams> {
-        if (!storeFile.exists()) return defaultPresets()
-        return runCatching {
+        val stored = if (storeFile.exists()) runCatching {
             val arr = JSONArray(storeFile.readText())
             val list = ArrayList<CinemaLookParams>(arr.length())
             for (i in 0 until arr.length()) {
                 list.add(fromJson(arr.getJSONObject(i)))
             }
-            if (list.isEmpty()) defaultPresets() else list
-        }.getOrElse { defaultPresets() }
+            if (list.isEmpty()) null else list
+        }.getOrNull() else null
+
+        if (stored == null) {
+            val fresh = defaultPresets()
+            saveAll(fresh)
+            prefs.edit().putInt(KEY_SEED_VERSION, CURRENT_SEED_VERSION).apply()
+            return fresh
+        }
+
+        // Re-seed only built-in stocks on recipe upgrades; user customs are
+        // preserved untouched. (Edits made to a built-in stock are intentionally
+        // reverted here so existing installs receive the corrected recipes.)
+        if (prefs.getInt(KEY_SEED_VERSION, 0) < CURRENT_SEED_VERSION) {
+            val builtInIds = BuiltInFilmLuts.catalog.map { it.id }.toSet()
+            val merged = defaultPresets() + stored.filterNot { it.id in builtInIds }
+            saveAll(merged)
+            prefs.edit().putInt(KEY_SEED_VERSION, CURRENT_SEED_VERSION).apply()
+            return merged
+        }
+        return stored
     }
 
     fun saveAll(presets: List<CinemaLookParams>) {
@@ -39,35 +58,88 @@ class TemplateStore(context: Context) {
         tmp.renameTo(storeFile)
     }
 
+    /**
+     * Full editable recipes for the 13 built-in stocks. The 33³ LUT cubes in
+     * BuiltInFilmLuts handle color science only (hue-vs-hue shifts, stock tint,
+     * skin rolloff, shoulder color); every tonal/organic value (exposure, warmth,
+     * contrast, fade, grain, halation, vignette, Motion) lives here so the
+     * PRESET_EDITOR sliders hydrate to the real recipe and stay dial-back-able.
+     */
     fun defaultPresets(): List<CinemaLookParams> = BuiltInFilmLuts.catalog.map { meta ->
+        val base = CinemaLookParams(
+            id = meta.id, name = meta.title, iconKey = meta.iconKey,
+            accentHex = meta.accentHex, lutId = meta.id
+        )
         when (meta.id) {
-            "8mm_home_reel" -> CinemaLookParams(
-                id = meta.id, name = meta.title, iconKey = meta.iconKey, accentHex = meta.accentHex,
-                lutId = meta.id, halation = 0.25f, grain = 0.38f, grainSize = 0.65f,
-                fade = 0.14f, vignette = 0.28f, gateWeave = 0.30f, flicker = 0.22f,
-                aspectGate = AspectGate.REEL_4_3,
+            "raw_clean" -> base.copy(intensity = 0f)
+            "8mm_home_reel" -> base.copy(
+                intensity = 0.85f, warmth = 0.22f, contrast = 0.15f, shadows = 0.12f,
+                fade = 0.28f, grain = 0.65f, grainSize = 0.72f, halation = 0.35f,
+                vignette = 0.45f, gateWeave = 0.35f, flicker = 0.30f,
                 reelCadence = com.reellits.app.core.ReelCadence.SUPER_8,
-                frameOffsetJitter = 0.35f,
-                frameLineSlip = 0.25f
+                frameOffsetJitter = 0.40f, frameLineSlip = 0.20f,
+                lightLeakIntensity = 0.25f, lightLeakFrequency = 0.30f,
+                aspectGate = AspectGate.REEL_4_3
             )
-            "matinee_35" -> CinemaLookParams(
-                id = meta.id, name = meta.title, iconKey = meta.iconKey, accentHex = meta.accentHex,
-                lutId = meta.id, halation = 0.18f, bloom = 0.12f, grain = 0.20f,
-                vignette = 0.18f, gateWeave = 0.12f, aspectGate = AspectGate.SCOPE_2_39
+            "matinee_35" -> base.copy(
+                intensity = 0.90f, contrast = 0.18f, highlights = -0.15f, shadows = 0.10f,
+                warmth = 0.08f, grain = 0.30f, grainSize = 0.35f, halation = 0.22f,
+                vignette = 0.25f, gateWeave = 0.12f, aspectGate = AspectGate.ACADEMY_1_85
             )
-            "tungsten_800" -> CinemaLookParams(
-                id = meta.id, name = meta.title, iconKey = meta.iconKey, accentHex = meta.accentHex,
-                lutId = meta.id, halation = 0.42f, bloom = 0.22f, grain = 0.32f,
-                aspectGate = AspectGate.ACADEMY_1_85
+            "tungsten_800" -> base.copy(
+                intensity = 0.95f, warmth = -0.28f, tint = 0.08f, contrast = 0.20f,
+                blacks = -0.10f, halation = 0.60f, bloom = 0.25f, grain = 0.50f,
+                grainSize = 0.45f, vignette = 0.30f, aspectGate = AspectGate.SCOPE_2_39
             )
-            else -> CinemaLookParams(
-                id = meta.id, name = meta.title, iconKey = meta.iconKey, accentHex = meta.accentHex,
-                lutId = meta.id
+            "shoebox_94" -> base.copy(
+                intensity = 0.85f, warmth = 0.26f, tint = 0.06f, contrast = -0.08f,
+                fade = 0.32f, saturation = -0.10f, grain = 0.42f, grainSize = 0.50f,
+                vignette = 0.35f
             )
+            "instant_matte" -> base.copy(
+                intensity = 0.80f, contrast = -0.15f, blacks = 0.18f, fade = 0.45f,
+                warmth = 0.10f, tint = -0.08f, grain = 0.28f, bloom = 0.18f,
+                vignette = 0.40f, aspectGate = AspectGate.SQUARE_1_1
+            )
+            "sunlit_400" -> base.copy(
+                intensity = 0.88f, exposureEv = 0.15f, warmth = 0.18f, highlights = -0.12f,
+                shadows = 0.16f, vibrance = 0.18f, grain = 0.32f, grainSize = 0.38f,
+                halation = 0.20f, bloom = 0.15f
+            )
+            "jade_transit" -> base.copy(
+                intensity = 0.90f, warmth = -0.12f, tint = -0.18f, contrast = 0.22f,
+                highlights = -0.10f, halation = 0.35f, grain = 0.36f, vignette = 0.28f,
+                aspectGate = AspectGate.SCOPE_2_39
+            )
+            "neon_fluor" -> base.copy(
+                intensity = 0.92f, warmth = -0.15f, tint = -0.14f, contrast = 0.25f,
+                vibrance = 0.24f, halation = 0.55f, bloom = 0.35f, grain = 0.40f
+            )
+            "cobalt_98" -> base.copy(
+                intensity = 0.85f, warmth = -0.22f, contrast = 0.14f, shadows = -0.08f,
+                fade = 0.15f, grain = 0.34f, vignette = 0.22f
+            )
+            "overpass_bleach" -> base.copy(
+                intensity = 0.90f, contrast = 0.38f, saturation = -0.45f, clarity = 0.25f,
+                blacks = -0.18f, grain = 0.45f, vignette = 0.35f
+            )
+            "rust_coast" -> base.copy(
+                intensity = 0.88f, warmth = 0.24f, contrast = 0.16f, shadows = 0.08f,
+                vibrance = 0.12f, halation = 0.28f, grain = 0.38f, vignette = 0.26f
+            )
+            "seaside_air" -> base.copy(
+                intensity = 0.80f, exposureEv = 0.20f, warmth = -0.06f, contrast = -0.10f,
+                highlights = 0.12f, shadows = 0.20f, fade = 0.18f, bloom = 0.22f,
+                grain = 0.22f
+            )
+            else -> base
         }
     }
 
     companion object {
+        private const val KEY_SEED_VERSION = "preset_seed_version"
+        private const val CURRENT_SEED_VERSION = 2
+
         fun toJson(p: CinemaLookParams): JSONObject = JSONObject().apply {
             put("schema", 2)
             put("id", p.id)

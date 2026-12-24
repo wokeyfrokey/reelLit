@@ -72,6 +72,12 @@ object BuiltInFilmLuts {
         )
     }
 
+    /**
+     * Color-science-only 33³ recipes: stock channel balance, hue-vs-luma split
+     * tints, skin roll-off and saturation matrices. No baked S-curves, black
+     * lifts, or contrast punch — those live in CinemaLookParams so the editor
+     * sliders (contrast, fade, blacks…) do not double-apply with the cube.
+     */
     private fun applyStock(id: String, r0: Float, g0: Float, b0: Float): Triple<Float, Float, Float> {
         var r = r0
         var g = g0
@@ -81,19 +87,20 @@ object BuiltInFilmLuts {
         when (id) {
             "raw_clean" -> Unit
             "8mm_home_reel" -> {
-                r = sCurve(r, 0.22f) * 1.07f + 0.04f
-                g = sCurve(g, 0.18f) * 1.01f + 0.025f
-                b = sCurve(b, 0.16f) * 0.86f + 0.03f
+                // Faded amber print cast + gentle desaturation
+                r = r * 1.07f
+                g = g * 1.01f
+                b = b * 0.86f
                 val l = 0.2126f * r + 0.7152f * g + 0.0722f * b
                 r = lerp(l, r, 0.92f)
                 g = lerp(l, g, 0.92f)
                 b = lerp(l, b, 0.92f)
+                val sh = (1f - luma).pow(2f)
+                r += sh * 0.020f
+                b -= sh * 0.015f
             }
             "matinee_35" -> {
-                // Classic teal shadow, warm amber highlight
-                r = sCurve(r, 0.26f)
-                g = sCurve(g, 0.24f)
-                b = sCurve(b, 0.22f)
+                // Classic teal shadow, warm amber highlight (split only, no S-curve)
                 val sh = (1f - luma).pow(2f)
                 val hi = luma.pow(1.6f)
                 r += hi * 0.08f - sh * 0.045f
@@ -101,78 +108,78 @@ object BuiltInFilmLuts {
                 b -= hi * 0.06f - sh * 0.06f
             }
             "tungsten_800" -> {
-                r = sCurve(r, 0.20f) * 0.90f
-                g = sCurve(g, 0.18f) * 0.98f
-                b = sCurve(b, 0.16f) * 1.14f + 0.015f
+                // Daylight-balanced tungsten correction cast + warm shoulder
+                r = r * 0.90f
+                g = g * 0.98f
+                b = b * 1.14f
                 val hi = smoothstep(0.65f, 1.0f, luma)
                 r += hi * 0.09f
                 b -= hi * 0.04f
             }
             "shoebox_94" -> {
-                r = lerp(r, sCurve(r, 0.12f) * 1.06f + 0.045f, 0.85f)
-                g = lerp(g, sCurve(g, 0.12f) * 1.02f + 0.038f, 0.85f)
-                b = lerp(b, sCurve(b, 0.10f) * 0.91f + 0.055f, 0.85f)
+                // Consumer flash-warm cast
+                r = r * 1.06f
+                g = g * 1.02f
+                b = b * 0.91f
             }
             "instant_matte" -> {
-                r = 0.07f + r * 0.85f
-                g = 0.075f + g * 0.85f
-                b = 0.085f + b * 0.82f
+                // Cool shadows, warm highlights (matte lift lives in params fade)
+                r += luma * 0.03f
                 g += (1f - luma) * 0.03f
                 b += (1f - luma) * 0.025f
-                r += luma * 0.03f
             }
             "sunlit_400" -> {
-                r = sCurve(r, 0.18f) * 1.08f + 0.015f
-                g = sCurve(g, 0.18f) * 1.03f + 0.01f
-                b = sCurve(b, 0.15f) * 0.92f
+                r = r * 1.08f
+                g = g * 1.03f
+                b = b * 0.92f
                 val l = 0.2126f * r + 0.7152f * g + 0.0722f * b
                 r = lerp(l, r, 1.14f)
                 g = lerp(l, g, 1.12f)
                 b = lerp(l, b, 1.04f)
             }
             "jade_transit" -> {
-                r = sCurve(r, 0.22f) * 0.94f
-                g = sCurve(g, 0.20f) * 1.05f + 0.02f
-                b = sCurve(b, 0.20f) * 1.02f + 0.015f
+                r = r * 0.94f
+                g = g * 1.05f
+                b = b * 1.02f
                 val sh = (1f - luma).pow(1.8f)
                 g += sh * 0.045f
                 r -= sh * 0.02f
             }
             "neon_fluor" -> {
-                r = sCurve(r, 0.25f) * 0.96f
-                g = sCurve(g, 0.24f) * 1.06f
-                b = sCurve(b, 0.25f) * 1.10f
+                r = r * 0.96f
+                g = g * 1.06f
+                b = b * 1.10f
                 val hi = smoothstep(0.6f, 1.0f, luma)
                 r += hi * 0.07f
                 b += hi * 0.05f
             }
             "cobalt_98" -> {
-                r = sCurve(r, 0.20f) * 0.91f
-                g = sCurve(g, 0.20f) * 0.97f
-                b = sCurve(b, 0.22f) * 1.12f + 0.025f
+                r = r * 0.91f
+                g = g * 0.97f
+                b = b * 1.12f
                 val l = 0.2126f * r + 0.7152f * g + 0.0722f * b
                 r = lerp(l, r, 0.90f)
                 g = lerp(l, g, 0.95f)
                 b = lerp(l, b, 1.10f)
             }
             "overpass_bleach" -> {
-                val c = sCurve(luma, 0.38f)
-                r = lerp(r, c, 0.72f) * 0.98f + 0.01f
-                g = lerp(g, c, 0.72f) * 1.00f + 0.01f
-                b = lerp(b, c, 0.72f) * 1.03f + 0.015f
+                // Silver-bleach desaturation mix; punch lives in params contrast
+                r = lerp(r, luma, 0.72f) * 0.98f
+                g = lerp(g, luma, 0.72f)
+                b = lerp(b, luma, 0.72f) * 1.03f
             }
             "rust_coast" -> {
-                r = sCurve(r, 0.20f) * 1.10f + 0.02f
-                g = sCurve(g, 0.18f) * 0.99f
-                b = sCurve(b, 0.18f) * 0.88f + 0.025f
+                r = r * 1.10f
+                g = g * 0.99f
+                b = b * 0.88f
                 val sh = (1f - luma).pow(2.0f)
                 b += sh * 0.06f
                 r += smoothstep(0.3f, 0.8f, luma) * 0.05f
             }
             "seaside_air" -> {
-                r = 0.03f + sCurve(r, 0.08f) * 0.95f
-                g = 0.04f + sCurve(g, 0.08f) * 0.98f
-                b = 0.06f + sCurve(b, 0.08f) * 1.01f
+                r = r * 0.95f
+                g = g * 0.98f
+                b = b * 1.01f
                 val l = 0.2126f * r + 0.7152f * g + 0.0722f * b
                 r = lerp(l, r, 0.88f)
                 g = lerp(l, g, 0.93f)
@@ -180,12 +187,6 @@ object BuiltInFilmLuts {
             }
         }
         return Triple(r, g, b)
-    }
-
-    private fun sCurve(x: Float, strength: Float): Float {
-        val c = x.coerceIn(0f, 1f)
-        val smooth = c * c * (3f - 2f * c)
-        return lerp(c, smooth, strength)
     }
 
     private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {

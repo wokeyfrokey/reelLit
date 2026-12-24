@@ -94,6 +94,8 @@ class CinemaRenderer(
     private var uSurfaceAspect = -1
     private var uAspectGate = -1
     private var uContentScale = -1
+    private var uLutSize = -1
+    private var uFrameAspect = -1
 
     private var uIntensity = -1
     private var uExposureEv = -1
@@ -179,6 +181,7 @@ class CinemaRenderer(
     private val compareSplitXRef = AtomicReference(-1f)
     private val recordingActive = AtomicBoolean(false)
     @Volatile private var activeFps: Float = 24f
+    @Volatile private var activeLutSize: Int = 17
     private var lastTexUpdateNs: Long = 0L
     private var firstVideoPtsNs: Long = -1L
     private var lastVideoPtsNs: Long = -1L
@@ -281,7 +284,9 @@ class CinemaRenderer(
     private fun initEgl(surface: Surface) {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         val version = IntArray(2)
-        EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+        if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
+            android.util.Log.e("CinemaRenderer", "eglInitialize failed: 0x${EGL14.eglGetError().toString(16)}")
+        }
 
         val attribList = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
@@ -296,13 +301,24 @@ class CinemaRenderer(
         val numConfigs = IntArray(1)
         EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
         eglConfig = configs[0]
+        if (eglConfig == null) {
+            android.util.Log.e("CinemaRenderer", "No EGL ES3 config available: 0x${EGL14.eglGetError().toString(16)}")
+        }
 
         val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
         eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+        if (eglContext == EGL14.EGL_NO_CONTEXT) {
+            android.util.Log.e("CinemaRenderer", "GLES 3.0 context creation failed: 0x${EGL14.eglGetError().toString(16)}")
+        }
 
         val surfAttribs = intArrayOf(EGL14.EGL_NONE)
         viewfinderEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, surface, surfAttribs, 0)
-        EGL14.eglMakeCurrent(eglDisplay, viewfinderEglSurface, viewfinderEglSurface, eglContext)
+        if (viewfinderEglSurface == EGL14.EGL_NO_SURFACE) {
+            android.util.Log.e("CinemaRenderer", "Viewfinder window surface failed: 0x${EGL14.eglGetError().toString(16)}")
+        }
+        if (!EGL14.eglMakeCurrent(eglDisplay, viewfinderEglSurface, viewfinderEglSurface, eglContext)) {
+            android.util.Log.e("CinemaRenderer", "eglMakeCurrent(viewfinder) failed: 0x${EGL14.eglGetError().toString(16)}")
+        }
     }
 
     private fun initGlResources() {
@@ -394,6 +410,8 @@ class CinemaRenderer(
         uSurfaceAspect = GLES30.glGetUniformLocation(compositeProgram, "uSurfaceAspect")
         uAspectGate = GLES30.glGetUniformLocation(compositeProgram, "uAspectGate")
         uContentScale = GLES30.glGetUniformLocation(compositeProgram, "uContentScale")
+        uLutSize = GLES30.glGetUniformLocation(compositeProgram, "uLutSize")
+        uFrameAspect = GLES30.glGetUniformLocation(compositeProgram, "uFrameAspect")
 
         uIntensity = GLES30.glGetUniformLocation(compositeProgram, "uIntensity")
         uExposureEv = GLES30.glGetUniformLocation(compositeProgram, "uExposureEv")
@@ -469,9 +487,11 @@ class CinemaRenderer(
         pendingLut.getAndSet(null)?.let { uploadLutTexture(it) }
         uploadCurveTextureIfDirty(params)
 
-        // Passes 1-3: 1/4-res ping-pong Gaussian blur (ONCE per frame; skip if neutral)
+        // Passes 1-3: fixed 360x640 reference-edge ping-pong Gaussian blur
+        // (ONCE per frame; skip if neutral). Surface-size independent so the
+        // preview and every export resolution share one identical glow spread.
         if (params.needsBlurPass) {
-            ensureBlurFbos(viewfinderWidth / 4, viewfinderHeight / 4)
+            ensureBlurFbos(REF_STREAM_WIDTH, REF_STREAM_HEIGHT)
             runBlurPasses(params)
         }
 
@@ -605,7 +625,9 @@ class CinemaRenderer(
 
         GLES30.glUniformMatrix4fv(uStMatrix, 1, false, stMatrix, 0)
         GLES30.glUniform1f(uTime, timeSec)
-        GLES30.glUniform2f(uTexelSize, 1f / width, 1f / height)
+        // Fixed virtual-frame texel basis: 4K encodes must not sample sharpen
+        // taps 2x farther apart than the 1080p preview.
+        GLES30.glUniform2f(uTexelSize, VIRTUAL_TEXEL_X, VIRTUAL_TEXEL_Y)
         val surfaceAspect = width.toFloat() / height.toFloat()
         val streamAspect = 9f / 16f
         val scaleX: Float
@@ -622,7 +644,31 @@ class CinemaRenderer(
         GLES30.glUniform1f(uSurfaceAspect, surfaceAspect)
         GLES30.glUniform1f(uAspectGate, params.aspectGate.ratio)
         GLES30.glUniform2f(uContentScale, scaleX, scaleY)
+        // Half-texel corrected LUT lookup needs the live cube size.
+        GLES30.glUniform1f(uLutSize, activeLutSize.toFloat())
+        // Vignette oval is anchored to the recorded frame aspect, identical on
+        // every viewfinder shape and every export resolution.
+        GLES30.glUniform1f(uFrameAspect, FRAME_ASPECT)
 
+        bindLookUniforms(params, timeSec, showZebra, beforeAfter, compareSplitX)
+
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glBindVertexArray(0)
+    }
+
+    /**
+     * SINGLE-SOURCE uniform binding: the viewfinder pass and the MediaCodec
+     * encoder pass route through this exact block, so no grading/motion slider
+     * can ever diverge between preview and .mp4. The isEncoderPass overlay
+     * values (zebra/before-after/split) are supplied as 0f/-1f by the caller.
+     */
+    private fun bindLookUniforms(
+        params: CinemaLookParams,
+        timeSec: Float,
+        showZebra: Float,
+        beforeAfter: Float,
+        compareSplitX: Float
+    ) {
         GLES30.glUniform1f(uIntensity, params.intensity)
         GLES30.glUniform1f(uExposureEv, params.exposureEv)
         GLES30.glUniform1f(uWarmth, params.warmth)
@@ -698,9 +744,6 @@ class CinemaRenderer(
         GLES30.glUniform1f(uShowZebra, showZebra)
         GLES30.glUniform1f(uBeforeAfter, beforeAfter)
         GLES30.glUniform1f(uCompareSplitX, compareSplitX)
-
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-        GLES30.glBindVertexArray(0)
     }
 
     private fun sampleHistogram() {
@@ -786,6 +829,7 @@ class CinemaRenderer(
 
     private fun uploadLutTexture(lut: CubeLut) {
         lastUploadedLut.set(lut)
+        activeLutSize = lut.size
         val buf = ByteBuffer.allocateDirect(lut.data.size * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
                 put(lut.data)
@@ -889,6 +933,22 @@ class CinemaRenderer(
     companion object {
         private const val EGL_RECORDABLE_ANDROID = 0x3142
 
+        /**
+         * phosLit OffscreenFilmBaker.GLOW_REFERENCE_SHORT_EDGE parity: the glow
+         * (halation/bloom/clarity) blur chain is always computed on a fixed
+         * reference-edge FBO (9:16 stream -> 360 x 640), never surfaceWidth / 4.
+         * Identical kernel radius for viewfinder, 1080p and 4K .mp4.
+         */
+        private const val GLOW_REFERENCE_SHORT_EDGE = 360
+        private const val REF_STREAM_WIDTH = GLOW_REFERENCE_SHORT_EDGE
+        private const val REF_STREAM_HEIGHT = GLOW_REFERENCE_SHORT_EDGE * 16 / 9 // 640
+
+        // Fixed virtual-frame texel basis (recorded 1080 x 1920 portrait):
+        // sharpen & detail steps must not shrink on 4K encodes.
+        private const val VIRTUAL_TEXEL_X = 1f / 1080f
+        private const val VIRTUAL_TEXEL_Y = 1f / 1920f
+        private const val FRAME_ASPECT = 1080f / 1920f
+
         private const val QUAD_VERTEX_SHADER = """#version 300 es
 layout(location = 0) in vec2 aPos;
 layout(location = 1) in vec2 aUv;
@@ -966,6 +1026,8 @@ uniform vec2 uTexelSize;
 uniform float uSurfaceAspect;
 uniform float uAspectGate;
 uniform vec2 uContentScale;
+uniform float uLutSize;
+uniform float uFrameAspect;
 
 uniform float uIntensity;
 uniform float uExposureEv;
@@ -1143,14 +1205,22 @@ vec3 applySuper8LightLeak(vec3 color, vec2 uv, float t) {
 }
 
 void main() {
-    // Viewfinder-only Before/After bypass
-    if (uBeforeAfter > 0.5) {
+    // Viewfinder-only Before/After: full bypass, or split wipe left of the handle.
+    // The encoder pass always receives uCompareSplitX = -1.0 and uBeforeAfter = 0.0,
+    // so overlays are never burned into exported .mp4 frames.
+    if (uBeforeAfter > 0.5 || (uCompareSplitX >= 0.0 && vUv.x < uCompareSplitX)) {
         fragColor = vec4(sampleCam(vUv), 1.0);
+        return;
+    }
+    // Amber 2px split hairline on the graded side (#FF9F0A)
+    if (uCompareSplitX >= 0.0 && abs(vUv.x - uCompareSplitX) < 0.0025) {
+        fragColor = vec4(1.0, 0.6235, 0.0392, 1.0);
         return;
     }
 
     // 1. UV Transform & Overscan (BEFORE all texture sampling)
-    float overscan = 1.0 + (uGateWeave + uImperfectionShake) * 0.012;
+    // Stage-0 motion overscan includes the 8mm jitter term (phosLit-shared spec).
+    float overscan = 1.0 + (uGateWeave + uImperfectionShake + uFrameOffsetJitter) * 0.015;
     vec2 uv = (vUv - 0.5) / overscan + 0.5;
 
     // Gate weave: low-frequency organic X/Y micro-drift <= 0.004 UV
@@ -1173,10 +1243,11 @@ void main() {
     float frameLineMask = 1.0;
     uv = applySuper8ReelMotion(uv, frameLineMask);
 
-    // 2. Pre-LUT: Edge-only chromatic aberration
+    // 2. Pre-LUT: Edge-weighted radial chromatic aberration
     vec3 col;
+    vec2 caCentered = uv - 0.5;
     if (uChromaAb > 0.001) {
-        vec2 off = (uv - 0.5) * (uChromaAb * 0.012);
+        vec2 off = caCentered * (uChromaAb * 0.012) * (1.0 + dot(caCentered, caCentered) * 2.0);
         col = vec3(
             sampleCam(uv + off).r,
             sampleCam(uv).g,
@@ -1218,7 +1289,7 @@ void main() {
     // 1/4-res blur consumers: Clarity, Halation, Bloom, Lens Softness
     if (uHalation > 0.001 || uBloom > 0.001 || abs(uClarity) > 0.001 || uLensSoftness > 0.001) {
         vec3 blurCol = texture(uBlurTex, clamp(uv, 0.0, 1.0)).rgb;
-        col += (col - blurCol) * (uClarity * 0.45);
+        col += (col - blurCol) * (uClarity * 0.6);
         col = mix(col, blurCol, uLensSoftness * 0.55);
         if (uHalation > 0.001) {
             float blurLuma = dot(blurCol, vec3(0.2126, 0.7152, 0.0722));
@@ -1226,7 +1297,7 @@ void main() {
             vec3 halo = blurLuma * halationTint * (uHalation * 0.85);
             col = 1.0 - (1.0 - col) * (1.0 - clamp(halo, 0.0, 1.0));
         }
-        col += blurCol * (uBloom * 0.55);
+        col += blurCol * (uBloom * 0.5);
     }
 
     col = clamp(col, 0.0, 1.0);
@@ -1239,8 +1310,9 @@ void main() {
     col.g = texture(uCurveTex, vec2(lg, 0.5)).b;
     col.b = texture(uCurveTex, vec2(lb, 0.5)).a;
 
-    // 3. 3D LUT (trilinear GL_RGB16F) blended by uIntensity
-    vec3 lutCol = texture(uLutTex, clamp(col, 0.0, 1.0)).rgb;
+    // 3. 3D LUT (trilinear GL_RGB16F) with half-texel corrected lookup, blended by uIntensity
+    vec3 lutUv = (clamp(col, 0.0, 1.0) * (uLutSize - 1.0) + 0.5) / uLutSize;
+    vec3 lutCol = texture(uLutTex, lutUv).rgb;
     col = mix(col, lutCol, clamp(uIntensity, 0.0, 1.0));
 
     // 4. Post-LUT: Skin-safe Vibrance & Global Saturation
@@ -1292,7 +1364,9 @@ void main() {
 
     if (uGrain > 0.001) {
         float gScale = mix(1.0, 3.2, clamp(uGrainSize, 0.0, 1.0));
-        vec2 gUv = floor((gl_FragCoord.xy / gScale)) + fract(uTime * 24.0) * 17.0;
+        // Fixed virtual 1080x1920 grain grid (phosLit vScreenUv math): identical
+        // grain size on a phone panel, a 1080p .mp4 and a 4K .mp4.
+        vec2 gUv = floor(vUv * vec2(1080.0, 1920.0) / gScale) + fract(uTime * 24.0) * 17.0;
         float gMono = (hash12(gUv) - 0.5);
         vec3 gVec = vec3(gMono);
         if (uColorGrain > 0.001) {
@@ -1304,7 +1378,7 @@ void main() {
             gVec = mix(gVec, gCol, clamp(uColorGrain, 0.0, 1.0));
         }
         float gluma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
-        float gWeight = 1.0 - abs(gluma - 0.45) * 1.1;
+        float gWeight = 4.0 * gluma * (1.0 - gluma);
         col += gVec * uGrain * 0.14 * max(gWeight, 0.2);
     }
 
@@ -1317,10 +1391,11 @@ void main() {
     // Matte Fade
     col = mix(col, vec3(0.06, 0.06, 0.07) + col * 0.86, uFade);
 
-    // Radial Vignette (aspect-corrected lens oval: inner 0.35 -> corner 0.78)
+    // Radial Vignette (fixed-frame-aspect oval: inner 0.35 -> corner 0.78,
+    // identical oval in viewfinder, 1080p and 4K — not surface-dependent)
     if (uVignette > 0.001) {
         vec2 vigCentered = vUv - 0.5;
-        vigCentered.x *= (uSurfaceAspect / 1.7778);
+        vigCentered.x *= (uFrameAspect / 1.7778);
         float vigDist = length(vigCentered);
         float vigFalloff = smoothstep(0.35, 0.78, vigDist);
         col *= clamp(1.0 - (vigFalloff * uVignette * 0.85), 0.0, 1.0);

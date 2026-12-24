@@ -113,6 +113,17 @@ class MainActivity : AppCompatActivity() {
     private var activeLenses: List<CinemaCameraController.PhysicalLens> = emptyList()
     private var activeLensIdx = 0
 
+    // Viewfinder pipeline guard: prevents surfaceCreated + onResume from ever
+    // double-attaching two EGL threads onto the same SurfaceView surface.
+    private var viewfinderAttached = false
+    private var resumed = false
+    private var pendingSurfaceTexture: android.graphics.SurfaceTexture? = null
+
+    // Viewfinder-only Before/After split wipe (double-tap toggles, drag moves handle).
+    private var splitWipeOn = false
+    private var splitX = 0.5f
+    private var lastTapUpMs = 0L
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
@@ -220,9 +231,16 @@ class MainActivity : AppCompatActivity() {
             onSurfaceTextureReady = { st ->
                 runOnUiThread {
                     if (hasPermission(Manifest.permission.CAMERA)) {
-                        cameraController.start(st, cameraController.currentConfig())
-                        uploadCurrentLut()
-                        renderer.setParams(activePreset)
+                        if (!resumed) {
+                            // Paired with onResume(): never open a capture session
+                            // while paused (the system would silently disconnect it,
+                            // leaving a frozen preview).
+                            pendingSurfaceTexture = st
+                        } else {
+                            cameraController.start(st, cameraController.currentConfig())
+                            uploadCurrentLut()
+                            renderer.setParams(activePreset)
+                        }
                     }
                 }
             },
@@ -269,6 +287,53 @@ class MainActivity : AppCompatActivity() {
         checkForUpdates()
         ensurePermissionsAndStart()
         handleIncomingPresetIntent(intent)
+    }
+
+    override fun onResume() {
+        resumed = true
+        super.onResume()
+        pendingSurfaceTexture?.let { st ->
+            pendingSurfaceTexture = null
+            if (hasPermission(Manifest.permission.CAMERA)) {
+                cameraController.start(st, cameraController.currentConfig())
+                uploadCurrentLut()
+                renderer.setParams(activePreset)
+            }
+        }
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            ensurePermissionsAndStart()
+            return
+        }
+        // If the SurfaceView surface survived the pause but the pipeline was
+        // torn down (or was never started because the surface wasn't valid),
+        // reopen Camera2 → SurfaceTexture → EGL cleanly. When the surface was
+        // destroyed, surfaceCreated() handles re-attachment instead.
+        if (!viewfinderAttached && b.viewfinderSurface.holder.surface.isValid) {
+            attachPipelineIfReady()
+        }
+    }
+
+    override fun onPause() {
+        resumed = false
+        pendingSurfaceTexture = null
+        // Never keep the Camera2 HAL or the EGL viewfinder thread alive in
+        // the background: the system silently disconnects the device there,
+        // which is the classic frozen/black preview on return.
+        if (isRecording) stopRecording()
+        splitWipeOn = false
+        renderer.setCompareSplitX(-1f)
+        viewfinderAttached = false
+        cameraController.stop()
+        renderer.detachViewfinder()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        recTimerJob?.cancel()
+        if (isRecording) runCatching { recorder.stop() }
+        cameraController.stop()
+        renderer.detachViewfinder()
+        super.onDestroy()
     }
 
     private fun handleIncomingPresetIntent(intent: android.content.Intent?) {
@@ -620,6 +685,7 @@ class MainActivity : AppCompatActivity() {
         var downX = 0f
         var downY = 0f
         var longPressTriggered = false
+        var splitDragged = false
         val lockRunnable = Runnable {
             longPressTriggered = true
             afLocked = true
@@ -638,10 +704,19 @@ class MainActivity : AppCompatActivity() {
                     b.formatPopover.visibility = View.GONE
                     b.overflowDrawer.visibility = View.GONE
                     longPressTriggered = false
+                    splitDragged = false
                     downTime = SystemClock.elapsedRealtime()
                     downX = ev.x
                     downY = ev.y
-                    v.postDelayed(lockRunnable, 500L)
+                    if (!splitWipeOn) v.postDelayed(lockRunnable, 500L)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (splitWipeOn) {
+                        splitDragged = true
+                        splitX = (ev.x / v.width.coerceAtLeast(1)).coerceIn(0.04f, 0.96f)
+                        renderer.setCompareSplitX(splitX)
+                    }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -649,18 +724,39 @@ class MainActivity : AppCompatActivity() {
                     if (!longPressTriggered && ev.actionMasked == MotionEvent.ACTION_UP &&
                         SystemClock.elapsedRealtime() - downTime < 500L
                     ) {
-                        val nx = (ev.x / v.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        val ny = (ev.y / v.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        if (afLocked) {
-                            afLocked = false
-                            b.afLockBadge.visibility = View.GONE
-                            cameraController.setAeAfLocked(false)
-                            showFocusReticle(ev.x, ev.y, doublePulse = false)
-                        } else {
-                            showFocusReticle(ev.x, ev.y, doublePulse = false)
-                            cameraController.triggerFocusAndMeter(nx, ny)
+                        val now = SystemClock.elapsedRealtime()
+                        when {
+                            splitWipeOn && !splitDragged -> {
+                                // Tap while in split-wipe mode: exit it.
+                                splitWipeOn = false
+                                renderer.setCompareSplitX(-1f)
+                                lastTapUpMs = 0L
+                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                            !splitWipeOn && now - lastTapUpMs < 300L -> {
+                                // Double-tap: enter split-wipe with the handle under the finger.
+                                splitWipeOn = true
+                                splitX = (ev.x / v.width.coerceAtLeast(1)).coerceIn(0.04f, 0.96f)
+                                renderer.setCompareSplitX(splitX)
+                                lastTapUpMs = 0L
+                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                            !splitWipeOn -> {
+                                lastTapUpMs = now
+                                val nx = (ev.x / v.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                val ny = (ev.y / v.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                if (afLocked) {
+                                    afLocked = false
+                                    b.afLockBadge.visibility = View.GONE
+                                    cameraController.setAeAfLocked(false)
+                                    showFocusReticle(ev.x, ev.y, doublePulse = false)
+                                } else {
+                                    showFocusReticle(ev.x, ev.y, doublePulse = false)
+                                    cameraController.triggerFocusAndMeter(nx, ny)
+                                }
+                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
                         }
-                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     }
                     true
                 }
@@ -670,6 +766,8 @@ class MainActivity : AppCompatActivity() {
 
         b.viewfinderSurface.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
+                if (viewfinderAttached) return
+                viewfinderAttached = true
                 val frame = holder.surfaceFrame
                 renderer.attachViewfinder(holder.surface, frame.width(), frame.height())
             }
@@ -679,6 +777,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
+                viewfinderAttached = false
                 if (isRecording) stopRecording()
                 cameraController.stop()
                 renderer.detachViewfinder()
@@ -1560,7 +1659,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun attachPipelineIfReady() {
+        if (!hasPermission(Manifest.permission.CAMERA)) return
         if (b.viewfinderSurface.holder.surface.isValid) {
+            viewfinderAttached = true
             val f = b.viewfinderSurface.holder.surfaceFrame
             renderer.detachViewfinder()
             renderer.attachViewfinder(b.viewfinderSurface.holder.surface, f.width(), f.height())
