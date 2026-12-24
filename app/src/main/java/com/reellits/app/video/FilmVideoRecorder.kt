@@ -86,6 +86,17 @@ class FilmVideoRecorder(private val context: Context) {
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            // Explicit H.264 VUI color metadata. The GLES passes emit full-range
+            // BT.709 RGB (0..1). Declaring STANDARD=BT709 + RANGE=LIMITED makes the
+            // hardware RGB->YUV path apply the same full-range -> legal-range
+            // [16..235] BT.709 matrix that standard players then expand back 1:1 —
+            // matching the live viewfinder exactly. Unspecified keys let some
+            // chipsets assume legacy BT.601 (saturation shift), and declaring
+            // FULL range risks double-expansion on encoders that ignore it
+            // (crushed blacks). TRANSFER stays unspecified so players fall back
+            // to Rec.709/sRGB gamma, the viewfinder's native output space.
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
         }
         val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
             configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)

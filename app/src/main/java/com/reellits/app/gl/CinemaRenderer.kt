@@ -183,9 +183,10 @@ class CinemaRenderer(
     @Volatile private var activeFps: Float = 24f
     @Volatile private var activeLutSize: Int = 17
     private var lastTexUpdateNs: Long = 0L
+    private var frameClockSec: Float = 0f
+    private var lastEncodedFrameTs: Long = -1L
     private var firstVideoPtsNs: Long = -1L
     private var lastVideoPtsNs: Long = -1L
-    private val startTimeMs = SystemClock.elapsedRealtime()
 
     private val frameAvailableRunnable = Runnable { renderFrame() }
 
@@ -238,6 +239,7 @@ class CinemaRenderer(
             encoderEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg, surface, attrs, 0)
             firstVideoPtsNs = -1L
             lastVideoPtsNs = -1L
+            lastEncodedFrameTs = -1L
             recordingActive.set(encoderEglSurface != EGL14.EGL_NO_SURFACE)
         }
     }
@@ -246,6 +248,7 @@ class CinemaRenderer(
         recordingActive.set(false)
         firstVideoPtsNs = -1L
         lastVideoPtsNs = -1L
+        lastEncodedFrameTs = -1L
         glHandler?.post { detachEncoderSurfaceInternal() }
     }
 
@@ -379,6 +382,7 @@ class CinemaRenderer(
         // ALWAYS upload 3D LUT and 256x1 RGBA Tone Curve on every new EGLContext
         // (prevents uninitialized curve texture returning (0,0,0,1) -> solid blue screen).
         lastTexUpdateNs = 0L
+        frameClockSec = 0f
         val activeLut = pendingLut.getAndSet(null) ?: lastUploadedLut.get()
         if (activeLut != null) {
             uploadLutTexture(activeLut)
@@ -481,9 +485,17 @@ class CinemaRenderer(
             st.updateTexImage()
             st.getTransformMatrix(stMatrix)
             lastTexUpdateNs = nowNs
+            // Deterministic capture-clock seed: each ingested reel frame advances
+            // the shader time by exactly one frame period instead of wall-clock
+            // elapsed time. Flicker/grain/light-leak step identically between the
+            // viewfinder draw and the encoder draw of that same frame, and sensor
+            // hiccups (e.g. a 10fps thermal drop) can no longer desync the baked
+            // temporal effects between preview and .mp4.
+            val tickFps = if (cadenceFps > 0f) cadenceFps else activeFps
+            frameClockSec += 1f / tickFps.coerceAtLeast(1f)
         }
         val frameTs = st.timestamp
-        val timeSec = (SystemClock.elapsedRealtime() - startTimeMs) * 0.001f
+        val timeSec = frameClockSec
         pendingLut.getAndSet(null)?.let { uploadLutTexture(it) }
         uploadCurveTextureIfDirty(params)
 
@@ -516,8 +528,17 @@ class CinemaRenderer(
 
         EGL14.eglSwapBuffers(eglDisplay, viewfinderEglSurface)
 
-        // Pass 4b: MediaCodec Input EGLSurface (overlays ALWAYS forced off)
-        if (recordingActive.get() && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+        // Pass 4b: MediaCodec Input EGLSurface (overlays ALWAYS forced off).
+        // Draw once per real reel frame (frameTs change): the capture clock,
+        // stMatrix and camera texture are frozen between ingested frames, so a
+        // per-vsync redraw (120Hz panel) would only feed exact duplicate frames
+        // to the encoder — wasting bitrate, skewing rate control, and breaking
+        // the 1:1 frame mapping. PTS still derives from the real sensor
+        // timestamps, so durations stay true even when the camera drops to 10fps.
+        if (recordingActive.get() && encoderEglSurface != EGL14.EGL_NO_SURFACE &&
+            frameTs != lastEncodedFrameTs
+        ) {
+            lastEncodedFrameTs = frameTs
             EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
             drawPass4(
                 width = encoderWidth,
@@ -547,20 +568,12 @@ class CinemaRenderer(
         GLES30.glBindVertexArray(vao)
         GLES30.glViewport(0, 0, blurWidth, blurHeight)
 
-        // Pass 1: Extract bright highlights & blur horizontally into fboA
-        // Apply the exact same uContentScale + uStMatrix as Pass 4 so halation/bloom
-        // align pixel-for-pixel with the oriented, cropped live image.
-        val vfAspect = viewfinderWidth.toFloat() / viewfinderHeight.toFloat()
-        val streamAspect = 9f / 16f
-        val blurScaleX: Float
-        val blurScaleY: Float
-        if (vfAspect < streamAspect) {
-            blurScaleX = vfAspect / streamAspect
-            blurScaleY = 1f
-        } else {
-            blurScaleX = 1f
-            blurScaleY = streamAspect / vfAspect
-        }
+        // Pass 1: Extract bright highlights & blur horizontally into fboA.
+        // The glow field is baked in FULL upright content space (scale 1,1) so it
+        // is target-independent: Pass 4 remaps it through each draw's own
+        // uContentScale (viewfinder panel crop OR encoder framing), which is what
+        // keeps halation/bloom pixel-aligned in the .mp4 — baking the viewfinder
+        // crop into this texture previously misaligned the encoder's glow.
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blurFboA)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
@@ -570,7 +583,7 @@ class CinemaRenderer(
         GLES30.glUniform2f(uBlurDir, 1f, 0f)
         GLES30.glUniform1i(uBlurIsOes, 1)
         GLES30.glUniformMatrix4fv(uBlurStMatrix, 1, false, stMatrix, 0)
-        GLES30.glUniform2f(uBlurContentScale, blurScaleX, blurScaleY)
+        GLES30.glUniform2f(uBlurContentScale, 1f, 1f)
         GLES30.glUniform1f(uBlurThreshold, if (params.clarity != 0f || params.lensSoftness > 0.001f) 0.0f else 0.78f)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
@@ -886,6 +899,7 @@ class CinemaRenderer(
         if (vao != 0) { GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0); vao = 0 }
         if (vbo != 0) { GLES30.glDeleteBuffers(1, intArrayOf(vbo), 0); vbo = 0 }
         lastTexUpdateNs = 0L
+        frameClockSec = 0f
         curveDirty.set(true)
         if (viewfinderEglSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglDestroySurface(eglDisplay, viewfinderEglSurface)
@@ -1087,6 +1101,12 @@ uniform float uShowZebra;
 uniform float uBeforeAfter;
 uniform float uCompareSplitX;
 
+float curveCoord(float v) {
+    // Texel-center u for the 256x1 ramp (phosLit parity): texel i centers
+    // (i+0.5)/256 with value i/255.
+    return (clamp(v, 0.0, 1.0) * 255.0 + 0.5) / 256.0;
+}
+
 vec3 sampleCam(vec2 uv) {
     vec2 c = (uv - 0.5) * uContentScale + 0.5;
     vec2 t = (uStMatrix * vec4(clamp(c, 0.0, 1.0), 0.0, 1.0)).xy;
@@ -1243,11 +1263,11 @@ void main() {
     float frameLineMask = 1.0;
     uv = applySuper8ReelMotion(uv, frameLineMask);
 
-    // 2. Pre-LUT: Edge-weighted radial chromatic aberration
+    // 2. Pre-LUT: Edge-weighted radial chromatic aberration (phosLit cubic falloff)
     vec3 col;
     vec2 caCentered = uv - 0.5;
     if (uChromaAb > 0.001) {
-        vec2 off = caCentered * (uChromaAb * 0.012) * (1.0 + dot(caCentered, caCentered) * 2.0);
+        vec2 off = caCentered * dot(caCentered, caCentered) * (uChromaAb * 0.018);
         col = vec3(
             sampleCam(uv + off).r,
             sampleCam(uv).g,
@@ -1267,11 +1287,14 @@ void main() {
         col = clamp(col + lap * (uSharpen * 0.45), 0.0, 1.0);
     }
 
-    // Light & WB
+    // Light & WB (phosLit R/B & G/M white-balance multipliers; brightness keeps
+    // reelLit's -1..1 slider mapping since phosLit's uniform range differs)
     col *= exp2(uExposureEv);
-    col.r *= (1.0 + uWarmth * 0.18 + uTint * 0.06);
-    col.g *= (1.0 - uTint * 0.10);
-    col.b *= (1.0 - uWarmth * 0.18 + uTint * 0.06);
+    col.r *= (1.0 + uWarmth * 0.15);
+    col.b *= (1.0 - uWarmth * 0.15);
+    col.r *= (1.0 + uTint * 0.07);
+    col.g *= (1.0 - uTint * 0.14);
+    col.b *= (1.0 + uTint * 0.07);
     col += uBrightness * 0.22;
 
     float cFactor = 1.0 + uContrast * 0.55;
@@ -1286,59 +1309,104 @@ void main() {
     col -= uBlacks * smoothstep(0.35, 0.0, luma) * 0.25;
     col = (col - 0.35 * (1.0 - luma)) * (1.0 + uDehaze * 0.30) + 0.35 * (1.0 - luma);
 
-    // 1/4-res blur consumers: Clarity, Halation, Bloom, Lens Softness
-    if (uHalation > 0.001 || uBloom > 0.001 || abs(uClarity) > 0.001 || uLensSoftness > 0.001) {
-        vec3 blurCol = texture(uBlurTex, clamp(uv, 0.0, 1.0)).rgb;
-        col += (col - blurCol) * (uClarity * 0.6);
-        col = mix(col, blurCol, uLensSoftness * 0.55);
-        if (uHalation > 0.001) {
-            float blurLuma = dot(blurCol, vec3(0.2126, 0.7152, 0.0722));
-            vec3 halationTint = vec3(1.0, 0.22, 0.05);
-            vec3 halo = blurLuma * halationTint * (uHalation * 0.85);
-            col = 1.0 - (1.0 - col) * (1.0 - clamp(halo, 0.0, 1.0));
-        }
-        col += blurCol * (uBloom * 0.5);
-    }
-
     col = clamp(col, 0.0, 1.0);
 
-    // 256x1 RGBA Tone Curve (LUMA then R, G, B)
-    float lr = texture(uCurveTex, vec2(col.r, 0.5)).r;
-    float lg = texture(uCurveTex, vec2(col.g, 0.5)).r;
-    float lb = texture(uCurveTex, vec2(col.b, 0.5)).r;
-    col.r = texture(uCurveTex, vec2(lr, 0.5)).g;
-    col.g = texture(uCurveTex, vec2(lg, 0.5)).b;
-    col.b = texture(uCurveTex, vec2(lb, 0.5)).a;
+    // 3. 256x1 RGBA Tone Curve (phosLit order: per-channel splines first, then
+    // the LUMA channel as a hue-preserving gain; ramp packing r=luma, g=red,
+    // b=green, a=blue; texel-center sampling)
+    col.r = texture(uCurveTex, vec2(curveCoord(col.r), 0.5)).g;
+    col.g = texture(uCurveTex, vec2(curveCoord(col.g), 0.5)).b;
+    col.b = texture(uCurveTex, vec2(curveCoord(col.b), 0.5)).a;
+    float curLuma = max(dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+    float curvedLuma = texture(uCurveTex, vec2(curveCoord(curLuma), 0.5)).r;
+    col *= curvedLuma / curLuma;
+    col = clamp(col, 0.0, 1.0);
+
+    // 4. Optical glow from the shared 360x640 bright-pass blur (phosLit stage 3:
+    // AFTER the tone curve, BEFORE the LUT). Blur lives in full content space —
+    // remap through this draw's own framing crop (identical transform to
+    // sampleCam) so viewfinder and encoder glow land on the same scene point.
+    if (uHalation > 0.001 || uBloom > 0.001 || abs(uClarity) > 0.001 || uLensSoftness > 0.001) {
+        vec2 blurUv = (uv - 0.5) * uContentScale + 0.5;
+        vec3 blurCol = texture(uBlurTex, clamp(blurUv, 0.0, 1.0)).rgb;
+        col += (col - blurCol) * (uClarity * 0.6);
+        col = mix(col, blurCol, uLensSoftness * 0.55);
+        // Halation: red-orange scatter added onto the bright-pass field
+        // (phosLit coefficients: vec3(1.0, 0.24, 0.04) * uHalation * 1.15)
+        if (uHalation > 0.001) {
+            col += blurCol * vec3(1.0, 0.24, 0.04) * (uHalation * 1.15);
+        }
+        // Bloom: neutral Pro-Mist diffusion (phosLit: glow * uBloom * 0.45)
+        col += blurCol * (uBloom * 0.45);
+        col = clamp(col, 0.0, 1.0);
+    }
+
+    // 4b. Filmic highlight shoulder (phosLit stage 3b: endpoint-preserving
+    // rational roll-off above 0.65 luma, faint warm print tint; AFTER glow,
+    // BEFORE the LUT, so lamps roll into creamy highlights not flat white)
+    if (uHighlightRolloff > 0.001) {
+        float shoulderLuma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+        if (shoulderLuma > 0.65) {
+            float t = (shoulderLuma - 0.65) / 0.35;
+            float a = uHighlightRolloff * 1.9;
+            float cT = t / (1.0 + a * t);
+            float c1 = 1.0 / (1.0 + a);
+            float hRaw = cT / c1;
+            float h = t + (hRaw - t) * smoothstep(0.0, 0.40, t);
+            float targetLuma = 0.65 + 0.35 * h;
+            col *= targetLuma / max(shoulderLuma, 1e-4);
+            col += vec3(0.014, 0.006, 0.0) * h * uHighlightRolloff;
+            col = clamp(col, 0.0, 1.0);
+        }
+    }
 
     // 3. 3D LUT (trilinear GL_RGB16F) with half-texel corrected lookup, blended by uIntensity
     vec3 lutUv = (clamp(col, 0.0, 1.0) * (uLutSize - 1.0) + 0.5) / uLutSize;
     vec3 lutCol = texture(uLutTex, lutUv).rgb;
     col = mix(col, lutCol, clamp(uIntensity, 0.0, 1.0));
 
-    // 4. Post-LUT: Skin-safe Vibrance & Global Saturation
-    float lum2 = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    float maxC = max(col.r, max(col.g, col.b));
-    float minC = min(col.r, min(col.g, col.b));
-    float curSat = maxC - minC;
-    float vibMask = (1.0 - curSat) * (1.0 - smoothstep(0.05, 0.25, abs(col.r - col.g * 1.15)) * 0.4);
-    col = mix(vec3(lum2), col, 1.0 + uVibrance * vibMask * 0.8 + uSaturation * 0.85);
-
-    // 8-Band HSL Mixer
-    vec3 hsv = rgbToHsv(clamp(col, 0.0, 1.0));
-    const float centers[8] = float[8](0.0, 30.0/360.0, 60.0/360.0, 120.0/360.0, 180.0/360.0, 240.0/360.0, 275.0/360.0, 315.0/360.0);
-    float dH = 0.0; float dS = 0.0; float dL = 0.0;
-    for (int i = 0; i < 8; i++) {
-        float dist = abs(hsv.x - centers[i]);
-        dist = min(dist, 1.0 - dist);
-        float w = smoothstep(0.11, 0.0, dist);
-        dH += uHslHue[i] * w;
-        dS += uHslSat[i] * w;
-        dL += uHslLum[i] * w;
+    // 4. Post-LUT: Skin-safe Vibrance & Global Saturation (phosLit stage 4b —
+    // hue-windowed skin guard centred 28°±26°, attenuation weighted on mid-sat
+    // pixels; reelLit's saturation slider is -1..1 neutral-0, so the mix gain
+    // becomes 1.0 + uSaturation vs phosLit's direct multiplier at neutral 1.0)
+    if (abs(uVibrance) > 0.001) {
+        float vMax = max(col.r, max(col.g, col.b));
+        float vMin = min(col.r, min(col.g, col.b));
+        float vSat = vMax - vMin;
+        float vibLuma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+        float skinHue = rgbToHsv(clamp(col, 0.0, 1.0)).x * 360.0;
+        float skin = (1.0 - smoothstep(0.0, 26.0, abs(skinHue - 28.0)))
+            * smoothstep(0.08, 0.20, vSat) * (1.0 - smoothstep(0.45, 0.75, vSat));
+        float gain = uVibrance * (1.0 - smoothstep(0.1, 0.6, vSat) * 0.85) * (1.0 - 0.55 * skin);
+        col = mix(vec3(vibLuma), col, clamp(1.0 + gain, 0.0, 2.2));
     }
-    hsv.x = fract(hsv.x + dH * 0.08);
-    hsv.y = clamp(hsv.y * (1.0 + dS * 0.75), 0.0, 1.0);
-    hsv.z = clamp(hsv.z * (1.0 + dL * 0.45), 0.0, 1.0);
-    col = hsvToRgb(hsv);
+    if (abs(uSaturation) > 0.001) {
+        float satLuma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+        col = mix(vec3(satLuma), col, clamp(1.0 + uSaturation, 0.0, 2.5));
+    }
+
+    // 8-Band HSL Mixer (phosLit stage 4b: uniform 45°-spaced centers, full
+    // weight inside 15°, feathered to 0 at 37.5° so neighbouring bands
+    // cross-fade with no hard seams; hue ±30°, saturation x<=2.5, value ±30%)
+    float hslMx = max(col.r, max(col.g, col.b));
+    float hslMn = min(col.r, min(col.g, col.b));
+    float hslHue = rgbToHsv(clamp(col, 0.0, 1.0)).x * 360.0;
+    float hueShift = 0.0; float satMul = 1.0; float valAdd = 0.0;
+    for (int i = 0; i < 8; i++) {
+        float center = float(i) * 45.0;
+        float dist = abs(hslHue - center);
+        dist = min(dist, 360.0 - dist);
+        float w = 1.0 - smoothstep(15.0, 37.5, dist);
+        hueShift += uHslHue[i] * 30.0 * w;
+        satMul += uHslSat[i] * w;
+        valAdd += uHslLum[i] * 0.30 * w;
+    }
+    float hslS = (hslMx - hslMn) / max(hslMx, 1e-4);
+    col = hsvToRgb(vec3(
+        mod(hslHue + hueShift, 360.0) / 360.0,
+        clamp(hslS * clamp(satMul, 0.0, 2.5), 0.0, 1.0),
+        clamp(hslMx * (1.0 + valAdd), 0.0, 1.0)
+    ));
 
     // Calibration RGB shifts
     col.g += col.r * uCalib[0] * 0.15;
@@ -1356,49 +1424,61 @@ void main() {
     col += (hsvToRgb(vec3(uHighlightHue, 1.0, 0.5)) - 0.5) * (uHighlightSat * hiMask * 0.35);
     col += (hsvToRgb(vec3(uGlobalHue, 1.0, 0.5)) - 0.5) * (uGlobalSat * 0.25);
 
-    // 5. Film Finish & Temporal Flicker
-    if (uHighlightRolloff > 0.001) {
-        float roll = uHighlightRolloff * 1.4;
-        col = col / (1.0 + col * roll) * (1.0 + roll * 0.55);
-    }
+    // 5. Film Finish & Temporal Flicker (highlight shoulder moved pre-LUT above)
 
     if (uGrain > 0.001) {
         float gScale = mix(1.0, 3.2, clamp(uGrainSize, 0.0, 1.0));
-        // Fixed virtual 1080x1920 grain grid (phosLit vScreenUv math): identical
-        // grain size on a phone panel, a 1080p .mp4 and a 4K .mp4.
-        vec2 gUv = floor(vUv * vec2(1080.0, 1920.0) / gScale) + fract(uTime * 24.0) * 17.0;
-        float gMono = (hash12(gUv) - 0.5);
-        vec3 gVec = vec3(gMono);
-        if (uColorGrain > 0.001) {
-            vec3 gCol = vec3(
-                hash12(gUv + vec2(11.7, 3.1)) - 0.5,
-                gMono,
-                hash12(gUv + vec2(5.3, 19.4)) - 0.5
-            );
-            gVec = mix(gVec, gCol, clamp(uColorGrain, 0.0, 1.0));
-        }
-        float gluma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
-        float gWeight = 4.0 * gluma * (1.0 - gluma);
-        col += gVec * uGrain * 0.14 * max(gWeight, 0.2);
+        // phosLit stage 5 emulsion grain: normalized-UV 900-cell grid (identical
+        // cell count across viewfinder, 1080p and 4K), midtone bell weight
+        // 0.25 + 3*l*(1-l), amplitude 0.42, per-frame seed fract(uTime)*257.
+        vec2 gUv = floor(vUv * (900.0 / gScale));
+        float gMono = hash12(gUv + fract(uTime) * 257.0) - 0.5;
+        float grainLuma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+        float grainWeight = 0.25 + 3.0 * grainLuma * (1.0 - grainLuma);
+        col += vec3(gMono * uGrain * grainWeight * 0.42);
+    }
+    // phosLit stage 5b: RGB dye-cloud grain (per-channel silver-halide speckle,
+    // blue layer coarsest / green finest), clustered in midtones + shadows like
+    // a scanned color negative instead of uniform monochrome static.
+    if (uColorGrain > 0.001) {
+        float cgScale = mix(1.0, 3.2, clamp(uGrainSize, 0.0, 1.0));
+        vec2 dyeCell = floor(vUv * (820.0 / cgScale));
+        float dyeSeed = fract(uTime) * 257.0;
+        float nr = hash12(dyeCell + dyeSeed + vec2(0.0, 0.0)) - 0.5;
+        float ng = hash12(dyeCell + dyeSeed + vec2(31.7, 11.3)) - 0.5;
+        float nb = hash12(dyeCell + dyeSeed + vec2(57.1, 91.7)) - 0.5;
+        float dyeLuma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+        float dyeWeight = 0.30 + 2.0 * dyeLuma * (1.0 - dyeLuma) + 0.55 * (1.0 - dyeLuma);
+        col += vec3(nr, ng * 0.55, nb * (1.25 + (1.0 - dyeLuma) * 0.5))
+            * uColorGrain * dyeWeight * 0.30;
     }
 
+    // phosLit stage 5c: analog edge light leak — asymmetric amber-crimson wash
+    // anchored on a drifting point around the frame border, per-shot uTime seed.
     if (uLightLeak > 0.001) {
-        float leakBand = smoothstep(0.62, 0.0, abs(vUv.x - 0.08 + sin(uTime * 0.45) * 0.06))
-            * smoothstep(1.0, 0.15, vUv.y);
-        col += vec3(1.0, 0.36, 0.12) * leakBand * uLightLeak * 0.42;
+        float leakPhase = fract(uTime * 0.021);
+        vec2 anchor = vec2(
+            0.5 + 0.62 * sin(leakPhase * 6.28318),
+            0.5 + 0.62 * cos(leakPhase * 4.71)
+        );
+        vec2 leakD = (vUv - anchor) * vec2(1.12, 1.0);
+        float leakMask = pow(max(1.0 - length(leakD) / 0.95, 0.0), 2.3);
+        float breath = max(0.72 + 0.28 * sin(uTime * 0.55), 0.0);
+        col += vec3(0.34, 0.12, 0.03) * leakMask * uLightLeak * 0.85 * breath;
     }
 
-    // Matte Fade
-    col = mix(col, vec3(0.06, 0.06, 0.07) + col * 0.86, uFade);
+    // Matte Fade (phosLit stage 5d print washout: exposure-like contrast drop
+    // across the whole ramp with a +0.10*f black floor — identical at f=1 to
+    // the old mix form but with phosLit's exact floor constant)
+    col = col * (1.0 - uFade * 0.14) + (uFade * 0.10);
 
-    // Radial Vignette (fixed-frame-aspect oval: inner 0.35 -> corner 0.78,
-    // identical oval in viewfinder, 1080p and 4K — not surface-dependent)
+    // Vignette (phosLit stage 5 falloff shape: distSq * uVignette * 2.4 in
+    // normalized output UV — the same uv region maps to the same pixels in the
+    // viewfinder crop and the encoded frame, so preview and .mp4 match exactly)
     if (uVignette > 0.001) {
-        vec2 vigCentered = vUv - 0.5;
-        vigCentered.x *= (uFrameAspect / 1.7778);
-        float vigDist = length(vigCentered);
-        float vigFalloff = smoothstep(0.35, 0.78, vigDist);
-        col *= clamp(1.0 - (vigFalloff * uVignette * 0.85), 0.0, 1.0);
+        vec2 vigC = vUv - 0.5;
+        float distSq = dot(vigC, vigC);
+        col *= clamp(1.0 - distSq * uVignette * 2.4, 0.0, 1.0);
     }
 
     // Temporal Light Flicker
