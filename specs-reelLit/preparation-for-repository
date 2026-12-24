@@ -1,0 +1,151 @@
+Here is a ready-to-use **`.gitignore`** tailored for **reelLits** (Android / Kotlin / Gradle / CI-signed APK setup) plus a clean **repository preparation checklist** so you don't accidentally commit keystores, local secrets, or build artifacts.
+
+---
+
+### 1. `.gitignore`
+
+```gitignore
+# Built application files
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Gradle & Build outputs
+.gradle/
+build/
+app/build/
+*/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local configuration & secrets (NEVER commit these)
+local.properties
+*.jks
+*.keystore
+*.pepk
+*.p12
+*.pem
+app/release.jks
+keystore.properties
+github.properties
+
+# Android Studio / IntelliJ IDE
+.idea/
+*.iml
+.navigation/
+misc.xml
+deploymentTargetDropDown.xml
+render.experimental.xml
+workspace.xml
+tasks.xml
+usage.statistics.xml
+assetWizardSettings.xml
+
+# Logs, Crash Dumps & Profiler
+*.log
+*.hprof
+hs_err_pid*
+
+# OS-specific files
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Temporary media / exported test files
+*.mp4
+*.cube
+
+```
+
+*(Note: Keep `gradle/wrapper/gradle-wrapper.jar` and `gradle/wrapper/gradle-wrapper.properties` **tracked** so GitHub Actions can run `./gradlew assembleRelease` cleanly.)*
+
+---
+
+### 2. Repository Preparation Checklist
+
+1. **Initialize the exact directory skeleton**
+```text
+reelLits/
+├── .github/workflows/build-head.yml
+├── .gitignore
+├── settings.gradle.kts
+├── build.gradle.kts
+├── gradle.properties
+├── gradlew / gradlew.bat
+├── gradle/wrapper/
+└── app/
+    ├── build.gradle.kts
+    └── src/main/
+        ├── AndroidManifest.xml
+        ├── res/
+        │   ├── layout/ (activity_main.xml, item_param_row.xml, ...)
+        │   ├── values/ (colors.xml, strings.xml, themes.xml)
+        │   └── xml/file_paths.xml        # FileProvider for APK installs
+        └── java/com/reellits/app/
+            ├── MainActivity.kt
+            ├── core/      (CinemaLookParams.kt, CubeLut.kt)
+            ├── camera/    (CinemaCameraController.kt)
+            ├── gl/        (CinemaRenderer.kt)
+            ├── video/     (FilmVideoRecorder.kt)
+            ├── lut/       (CubeLutParser.kt, BuiltInFilmLuts.kt)
+            ├── templates/ (TemplateStore.kt, PresetAdapter.kt)
+            ├── ui/views/  (ToneCurveView.kt, ColorWheelView.kt, LiveHistogramView.kt)
+            └── updater/   (GitHubUpdater.kt)[cite: 1]
+
+```
+
+
+2. **Add `gradle.properties` baseline**
+```properties
+org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+android.nonTransitiveRClass=true
+
+```
+
+
+3. **Generate your release keystore locally (outside the repo)**
+```bash
+keytool -genkeypair -v \
+  -keystore reelLits-release.jks \
+  -alias reellits \
+  -keyalg RSA -keysize 2048 -validity 10000
+
+```
+
+
+Encode it to base64 for GitHub Secrets:
+* **Linux/macOS:** `base64 -w 0 reelLits-release.jks`
+* **Windows (PowerShell):** `[Convert]::ToBase64String([IO.File]::ReadAllBytes("reelLits-release.jks"))`
+
+
+4. **Configure GitHub Repository Secrets**
+Under **Settings → Secrets and variables → Actions**, add:
+* `RELEASE_KEYSTORE_BASE64`
+* `RELEASE_KEYSTORE_PASSWORD`
+* `RELEASE_KEY_ALIAS`
+* `RELEASE_KEY_PASSWORD`
+
+
+5. **Initial commit & push**
+```bash
+git init
+git branch -M main
+git add .
+git status   # Double-check NO .jks or local.properties are staged
+git commit -m "chore: initial reelLits project scaffold"
+git remote add origin https://github.com/<YOUR_USER>/reelLits.git
+git push -u origin main
+
+```
+
+
+
+Once pushed, `.github/workflows/build-head.yml` will automatically trigger, build the signed release APK with `CI_VERSION_CODE = github.run_number`, and publish it to your rolling `latest` pre-release.

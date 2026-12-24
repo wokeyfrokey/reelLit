@@ -1,0 +1,114 @@
+Here is the updated **reelLit** UI/UX parity blueprint as a copy-pastable Markdown spec, aligned 1:1 with **phosLit**'s exact dark Apple-inspired design system, bottom deck state machine, custom inspector views, and parameter row specs—while slotting in reelLit's video telemetry and `Motion` tab cleanly.
+
+```markdown
+# reelLit — UI/UX Design Specification (phosLit Visual Parity)
+
+## 1. Visual Design Language & Theme
+* **True Black OLED Canvas (`#000000`):** Full-bleed dark framing hides the S24 Ultra punch-hole camera and keeps the live viewfinder borderless.
+* **Surfaces & Hairlines:** Translucent frosted-dark capsules and cards (`#1C1C1E` primary, `#2C2C2E` elevated/inputs) with subtle `1dp` `#26FFFFFF` / `#1AFFFFFF` borders and rounded radii (`12dp–16dp` for cards/sheets, `999dp` pill radius for badges and selectors).
+* **Accent & Typography:**
+  * Primary accent: `#FF9F0A` (warm amber)
+  * Record active accent: `#FF3B30` (crimson ring/dot)
+  * Primary text: `#FFFFFF`
+  * Secondary labels: `#A1A1A6` / `#D1D1D6`
+  * Tabular numerals (`fontFeatureSettings = "tnum"`) on every numeric readout, shutter speed, ISO, timer, and editable pill so values never jitter as numbers change.
+* **Ergonomics & Feedback:** One-handed S24 Ultra thumb-zone layout (all interactive controls concentrated in the lower ~35% of the screen), minimum `44dp+` touch targets, and subtle `CLOCK_TICK` haptic feedback on toggles, resets, and capture triggers.
+
+---
+
+## 2. Spatial Screen Layout (Top to Bottom)
+
+```text
+┌─────────────────────────────────────────────┐
+│ [24 FPS] [180°]  ISO 100 1/48s  [+LUT][UPD] │ ← Top Telemetry Bar (read-only + quick actions)
+├─────────────────────────────────────────────┤
+│                                             │
+│             LIVE VIEWFINDER                 │ ← Unobstructed preview (aspect-locked)
+│     (Hold for Before/After "ORIGINAL")      │    Zero dimming when editor is open
+│                                             │
+│            [0.6x] (1x) [3x] [5x]            │ ← Floating Lens Switcher Capsule
+├─────────────────────────────────────────────┤
+│           UNIFIED BOTTOM DECK               │ ← Single state machine: CAMERA ↔ PRESET_EDITOR
+│  [Presets Strip w/ Custom Icons & Rings]    │
+│      [+LUT]      (( ● ))      [EDIT]        │
+└─────────────────────────────────────────────┘
+
+```
+
+* **Top Telemetry Bar:** Uncluttered single row pinned to the top safe area:
+* **Left:** Format/mode pills — `24 FPS` / `30 FPS` / `60 FPS`, `1080P` / `4K`, `180°` shutter lock pill, `ZEBRA` toggle, and live `MM:SS` recording timer (visible only while recording).
+* **Center:** Tabular `ISO` / `Shutter Speed` readout.
+* **Right:** Compact capsules for **Import `.cube`** (`+LUT`) and **GitHub Updater** (`UPD`).
+
+
+* **Live Viewfinder:** Always unobstructed and never dimmed when editing presets. Supports **press-and-hold** anywhere on the preview to temporarily bypass grading (`ORIGINAL` pill overlay) for instant Before/After comparison.
+* **Floating Lens Switcher:** Slim, centered translucent pill floating just above the bottom dock to jump directly between physical S24 Ultra lenses (`0.6x`, `1x`, `3x`, `5x`) with a highlighted active pill.
+
+---
+
+## 3. Unified Bottom Deck (2-State Machine)
+
+Instead of overlapping popups or modal dialogs that hide the frame, the bottom deck smoothly transitions (alpha/translation spring animations) between two mutually exclusive states. System back-press returns from `PRESET_EDITOR` → `CAMERA` before exiting.
+
+### State A: `CAMERA` (Default Capture View)
+
+1. **Horizontal Preset Carousel (`RecyclerView`):**
+* Selectable cards displaying each preset's custom icon (`iconKey` mapped to glyphs/vector icons like 35mm, Daylight, Night, Warm, Cinema, Mono) and accent ring (`accentHex`).
+* **Tap inactive preset:** Selects it immediately.
+* **Tap active preset (or `EDIT` button):** Smoothly slides open the inline `PRESET_EDITOR` without hiding the live viewfinder.
+
+
+2. **Shutter Row:**
+* Centered concentric tactile ring button (morphs into a crimson `#FF3B30` record ring/square while recording).
+* Flanked symmetrically by balanced circular/pill controls (`+LUT` quick import on the left, `EDIT` or last-capture shortcut on the right).
+
+
+
+### State B: `PRESET_EDITOR` (Inline Dark-Glass Sheet)
+
+* **Editor Header:**
+* Tappable custom icon badge (changes icon / `accentHex` color).
+* Inline editable preset name (`EditText`).
+* Utility strip: **Undo / Redo** stack (up to 30 steps), **Reset Tab** (with long-press **Reset All**), and **DONE** action (persists to `TemplateStore` and returns to `CAMERA`).
+
+
+* **Segmented Tab Bar:** Horizontally scrollable dark segmented strip:
+* **phosLit Base Tabs:** `LUT` | `Light` | `Curve` | `Color` | `Grading` | `Effects` | `Detail` | `Optics` | `Calib`
+* **reelLit Addition:** `Motion` tab containing **Gate Weave**, **Imperfection Shake**, **Rolling Shake**, **Light Flicker**, and **Aspect Gate** masks (`16:9`, `1.85:1`, `2.39:1`, `4:3`).
+
+
+
+---
+
+## 4. Parameter Controls & Custom Inspector Views
+
+### Modern Scrollable Parameter Rows (`item_param_row.xml`)
+
+* Wrapped inside a `NestedScrollView` capped in height (`~240dp–280dp`) so the live viewfinder stays visible above it.
+* **Generous Spacing:** `16dp–20dp` vertical gap between rows inside `#1C1C1E` subtle cards (`12dp` radius, `1dp` `#1AFFFFFF` hairline).
+* **Top Row:**
+* **Left:** Crisp parameter label (**tap label to reset** to neutral default with a `CLOCK_TICK` haptic).
+* **Right:** Editable numeric pill (`EditText` in `#2C2C2E` capsule, `tnum`, `numberDecimal|numberSigned`, clamps on Done/focus loss, zero recursive watcher loops).
+
+
+* **Sleek Slider Track:** Low-profile `3dp–4dp` track (muted `#33FFFFFF` inactive, warm `#FF9F0A` amber active), clean `14dp–16dp` circular white thumb, floating Material value bubble disabled (`app:labelBehavior="gone"`).
+
+### Custom Dark-Glass Views (Zero Third-Party Libraries)
+
+* **`ToneCurveView`:** Interactive monotone cubic spline on `#1C1C1E` card with grid, diagonal baseline, `LUMA | R | G | B` channel pills, `Point | Parametric` toggle, tap-to-add, drag-to-sculpt, double-tap-to-remove, and `Reset`.
+* **`ColorWheelView`:** Draggable Hue/Saturation wheel with crosshair dot + compact Luminance slider underneath, switching between `Shadows | Midtones | Highlights | Global` + `Blending` and `Balance` rows.
+* **`LiveHistogramView`:** Compact translucent 256-bin RGB + Luma histogram (`~10–12 fps` background sampling) with clickable **Shadow (left)** and **Highlight (right)** clipping warning triangles that toggle viewfinder-only red/blue zebras.
+
+---
+
+## 5. Key Interaction Safeguards
+
+* **Keyboard Handling:** `windowSoftInputMode="adjustResize"` with clean focus clearing on tap-outside / `Done` so editing a numeric pill or preset name never breaks or hides the bottom deck.
+* **Viewfinder-Only Overlays:** Clipping warnings, zebras, aspect guides (when optional), and Before/After bypass (`ORIGINAL`) are strictly viewfinder-only and are never burned into exported `.mp4` media.
+* **Live Parity:** Every UI tweak feeds a single immutable `CinemaLookParams` object driving both the live GLES preview and the MediaCodec recording pipeline (paired with its `.json` recipe sidecar).
+
+```[cite: 1]
+
+Let me know if you'd like the `item_param_row.xml` + `activity_main.xml` scaffold or the exact `CinemaLookParams.kt` contract next.
+
+```

@@ -1,0 +1,138 @@
+```markdown
+# reelLit — UI/UX Design Specification
+
+## 1. Design Philosophy
+* **Apple Camera Familiarity + Pro Film Depth:** Mirrors the muscle memory of the iOS Camera app—unobstructed dark viewfinder, swipe/tap lens selector, bottom shutter dock—while revealing deep film-emulation editing on demand.
+* **Dark OLED Canvas (`#000000`):** True black background maximizes viewfinder contrast and makes warm amber active telemetry pop without distracting the eye.
+* **Zero Clutter by Default:** Only essential telemetry sits on screen during capture. Film emulation sliders live cleanly inside a collapsible `PRESET_EDITOR` bottom sheet.
+* **Tactile & Precision-First:** Tabular numerals (`fontFeatureSettings = "tnum"`) prevent layout jitter during live ISO/shutter/timer updates. Minimum `44dp` touch targets on all interactive pills and buttons.
+
+---
+
+## 2. Visual Design Tokens
+
+| Token | Value | Usage |
+|---|---|---|
+| `bg.canvas` | `#000000` | Root window background, aspect gate letterbox/pillarbox |
+| `surface.capsule` | `#1C1C1E` (85% alpha) | Floating top pills, lens selector container, bottom dock |
+| `surface.control` | `#2C2C2E` | Slider tracks, numeric pills, inactive chips |
+| `border.hairline` | `#26FFFFFF` (1dp) | Subtle borders on translucent capsules and sheets |
+| `accent.primary` | `#FF9F0A` | Active tab indicator, slider fill, 180° shutter lock, active preset ring |
+| `accent.record` | `#FF3B30` | Active recording shutter square, live dot indicator |
+| `text.primary` | `#FFFFFF` | Active readouts, labels, selected tab |
+| `text.secondary` | `#8E8E93` | Inactive labels, muted units, secondary telemetry |
+
+---
+
+## 3. Screen Architecture & Layout
+
+```text
+┌──────────────────────────────────────────────────────────┐
+│  [24 FPS] [1080P] [180°] [ZEBRA]        ISO 400  1/48s   │ ← Top Telemetry Bar
+│                        ● 00:14                     [↑]   │ ← Rec Timer & Updater Badge
+├──────────────────────────────────────────────────────────┤
+│                                                          │
+│                                                          │
+│                 LIVE FILM VIEWFINDER                     │
+│          (Aspect Gate Mask: 16:9 / 1.85 / 2.39 / 4:3)    │
+│                                                          │
+│                 [Hold to Compare: RAW]                   │ ← Before/After Gesture
+│                                                          │
+│                    (0.6) (1×) (3) (5)                    │ ← Floating Lens Capsule
+├──────────────────────────────────────────────────────────┤
+│  [Preset Thumb]       (  ●  )            [Sliders Icon]  │ ← Bottom Dock (CAMERA state)
+│   Sunlit 400           REC                Edit Film      │
+└──────────────────────────────────────────────────────────┘
+
+```
+
+---
+
+## 4. Top Telemetry Bar
+
+Minimal translucent pill bar pinned to the top safe area:
+
+* **Frame Rate Pill:** Cycles `24` / `30` / `60` FPS (automatically grays out/falls back if the active lens caps at 30 fps).
+* **Resolution Pill:** Toggles `1080P` / `4K`.
+* **180° Shutter Lock Pill:** Toggles `AUTO` ↔ `180°` (highlights in `#FF9F0A` when locked to `1 / (2 × fps)`).
+* **Zebra Pill:** Toggles viewfinder-only overexposure zebras (never baked into `.mp4` export).
+* **Live Readout:** Tabular `ISO` + `Shutter Speed` readout on the trailing edge.
+* **Recording Timer:** Appears centered (`● MM:SS`) only while recording is active.
+* **Updater Badge:** Subtle icon pill indicating when a new GitHub pre-release APK is available.
+
+---
+
+## 5. Viewfinder Interactions
+
+* **Tap to Focus / AE:** Single tap displays a crisp `#FF9F0A` square reticle with an inline vertical EV slider beside it.
+* **Hold for Before / After:** Press and hold anywhere on the viewfinder to temporarily bypass the entire LUT/grading/motion shader and preview the clean camera feed (`uBeforeAfter = 1.0`).
+* **Aspect Gate Mask:** Real-time `#000000` letterbox/pillarbox overlay (`16:9 Full`, `1.85:1 Academy`, `2.39:1 Scope`, `4:3 8mm Reel`) matching the exported `.mp4` frame identically.
+* **Lens Selector Capsule:** Centered floating pill above the bottom dock (`0.6×`, `1×`, `3×`, `5×`). Active lens expands with amber text (`#FF9F0A`) and smooth spring scale feedback.
+
+---
+
+## 6. Bottom Dock State Machine
+
+Single dock container with two mutually exclusive states animated smoothly with a spring transition:
+
+### State A: `CAMERA` (Default Capture View)
+
+* **Leading:** Quick Preset Selector thumbnail button (shows active film stock name/preview badge).
+* **Center:** Iconic shutter button—outer `2dp` white ring with inner circle that morphs from white/amber idle to `#FF3B30` rounded square during recording.
+* **Trailing:** Film Editor toggle (`PRESET_EDITOR` icon) to open/close the grading drawer.
+
+### State B: `PRESET_EDITOR` (Inline Film Emulation Sheet)
+
+Expands cleanly over the lower ~42% of the screen while keeping the live graded viewfinder unobstructed above it so every slider edit reflects in real time.
+
+```text
+┌──────────────────────────────────────────────────────────┐
+│  LUT  |  Light  |  Curve  |  Color  |  Effects | Motion  │ ← 6-Tab Bar (#FF9F0A underline)
+├──────────────────────────────────────────────────────────┤
+│  Gate Weave          [──────●────────]   [ 0.25 ]        │ ← item_param_row
+│  Imperfection Shake  [───●───────────]   [ 0.12 ]        │   (Tap label = reset)
+│  Rolling Shake       [──●────────────]   [ 0.08 ]        │   (Tap pill = exact input)
+│  Light Flicker       [────●──────────]   [ 0.18 ]        │
+│  Aspect Gate         [16:9] [1.85] [2.39] [4:3]          │ ← Segmented Gate Picker
+├──────────────────────────────────────────────────────────┤
+│  [ Reset Tab ]                         [ Done / Capture ]│ ← Sheet Footer
+└──────────────────────────────────────────────────────────┘
+
+```
+
+---
+
+## 7. Reusable Parameter Row (`item_param_row`)
+
+Every slider inside the 6 tabs uses a single unified component:
+
+* **Label (Left):** Concise parameter name. **Tap label to reset** the parameter directly to its neutral default.
+* **Track (Center):** Thin `2dp` `#2C2C2E` track with `#FF9F0A` active fill and a compact `16dp` white thumb.
+* **Numeric Pill (Right):** `44dp+` tappable `#2C2C2E` capsule with tabular numerals (`tnum`). **Tap pill** to type an exact value via an inline numeric `EditText`.
+
+---
+
+## 8. The 6 Editor Tabs
+
+| Tab | Controls Included |
+| --- | --- |
+| **1. LUT** | Horizontal film stock strip (13 built-in procedural stocks + imported `.cube` files) and **Intensity** slider (`0–100%`). |
+| **2. Light** | Exposure (EV), Warmth, Tint, Brightness, Contrast, Whites, Blacks, Shadows, Highlights, Dehaze, Clarity. |
+| **3. Curve** | Interactive `ToneCurveView` with channel switcher pills (`LUMA`, `R`, `G`, `B`) and pinch/tap point reset. |
+| **4. Color** | Vibrance, Saturation, 8-Band HSL Mixer (`RED` → `MAGENTA`), Split Toning (Shadow/Highlight Hue, Sat, Balance). |
+| **5. Effects** | Chroma Aberration, Sharpen, Halation, Bloom, Film Grain, Grain Size, Matte Fade, Vignette. |
+| **6. Motion** | **Gate Weave**, **Imperfection Shake**, **Rolling Shake**, **Light Flicker**, and **Aspect Gate** (`16:9`, `1.85:1`, `2.39:1`, `4:3`). |
+
+---
+
+## 9. UX Guardrails & Feedback
+
+* **No Modal Interruptions:** Adjusting film emulation settings never covers the viewfinder or stops the preview stream.
+* **WYSIWYG Parity:** What you see in the viewfinder (grading, motion shake, flicker, aspect gate) matches the exported `.mp4`—only `ZEBRA` and `Before/After` bypass are excluded from the encoder surface.
+* **Instant Reset Gestures:** Double-tap curve points or single-tap any parameter label to snap back to neutral without digging into menus.
+* **Haptic Detents:** Subtle tick feedback on FPS/resolution changes, lens switches, 180° lock toggle, and slider zero-crossings.
+* **Recording Safety:** Switching to `CAMERA` state or starting recording keeps the current preset recipe locked and writes a matching `.json` sidecar alongside every `.mp4`.
+
+```[cite: 1]
+
+```

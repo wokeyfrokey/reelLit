@@ -1,0 +1,83 @@
+Here is the complete **reelLit** features list and implementation strategy, grounded in your `phosLit` handoff blueprint and the new motion-picture architecture.
+
+## 1. Complete Feature List
+
+| Category | Feature | Details / Specs |
+| --- | --- | --- |
+| **Camera & Optics** | Multi-Lens Switching | Physical lens enumeration (`0.6x`, `1x`, `3x`, `5x` sorted by focal length) + runtime `CONTROL_ZOOM_RATIO` and non-RAW device fallback |
+|  | Clean HAL Stream | Lightweight `TEMPLATE_RECORD` 16:9 stream (`1920x1080`, optional `3840x2160` 4K) with `EDGE_MODE_OFF` and `NOISE_REDUCTION_MODE_OFF` |
+|  | Frame Rate Control | Selectable `24` / `30` / `60` FPS validated per physical lens against `CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES` |
+|  | 180° Shutter Lock | Toggles `AUTO` (AE on with EV comp) ↔ `180° LOCK` (`CONTROL_AE_MODE_OFF`, `SENSOR_EXPOSURE_TIME = 1 / (2 × fps)` → `1/48s`, `1/60s`, `1/120s`, `SENSOR_FRAME_DURATION = 1 / fps`) plus manual ISO/shutter overrides |
+| **Color & Grading** | 3D LUT Engine | `17³`, `33³`, `65³` `.cube` parsing (`Dispatchers.Default`) + 13 built-in procedural stocks (*RAW Clean, 8mm Home Reel, Matinee 35, Tungsten 800, Shoebox 94, Instant Matte, Sunlit 400, Jade Transit, Neon Fluor, Cobalt 98, Overpass Bleach, Rust & Coast, Seaside Air*) |
+|  | Pre-LUT Optics & Light | Edge-only chromatic aberration, 5-tap unsharp mask, exposure EV, warmth, tint, brightness, contrast, whites, blacks, additive smooth shadows/highlights, dehaze, clarity, `256×1` RGBA Tone Curve (`LUMA`, `R`, `G`, `B`), soft-knee Halation & Bloom |
+|  | Post-LUT Color & Finish | Skin-safe vibrance, global saturation, smooth-windowed 8-Band HSL Mixer (`RED`→`MAGENTA`), Split Toning (shadow/highlight hue/sat + balance), luminance-weighted animated grain (`grainSize`), matte fade, radial vignette |
+| **Motion & Cinema** | Mechanical Gate Weave | Low-frequency organic X/Y micro-drift (`<= 0.004` UV amplitude) with subtle overscan (`1.0 + uGateWeave * 0.012`) to prevent black borders |
+|  | Imperfection & Rolling Shake | Configurable organic handheld micro-shake plus vertical-row rolling-shutter wobble driven by `vUv.y` and `uTime` |
+|  | Light Flickering | Temporal frame-to-frame luminance breathing (`1.0 + sin(uTime * 1.7) * sin(uTime * 0.63) * uFlicker * 0.045`) + optional high-frequency projector shutter flicker |
+|  | Aspect Gate Masks | `16:9` (Full), `1.85:1` (Academy), `2.39:1` (Scope), and `4:3` (8mm Reel) rendered identically in viewfinder and `.mp4` export |
+| **Recording & Output** | Dual-Surface Video Export | Hardware `MediaCodec` (`video/avc` H.264, `COLOR_FormatSurface`) + optional `AudioRecord` (`44.1 kHz` mono PCM → `128 kbps` AAC) muxed via `MediaMuxer` |
+|  | Atomic Storage & Sidecars | `IS_PENDING` MediaStore writes to `DCIM/reelLits/reelLits_<ts>.mp4` paired with a `.json` recipe sidecar in `Documents/reelLits/` |
+| **UI & Tools** | One-Handed Dark OLED UI | `#000000` canvas, `#1C1C1E`/`#2C2C2E` capsules, `#FF9F0A` amber accent, tabular numerals (`tnum`), `CAMERA ↔ PRESET_EDITOR` bottom deck, `item_param_row` sliders, `ToneCurveView`, `ColorWheelView`, `LiveHistogramView` |
+|  | Viewfinder-Only Overlays | Press-and-hold `ORIGINAL` Before/After bypass and Exposure Zebras (`uShowZebra` / `uBeforeAfter` forced to `0.0` on encoder pass) |
+|  | Self-Updater & CI/CD | Rolling `latest` GitHub pre-release workflow (`.github/workflows/build-head.yml`) signing APKs with `CI_VERSION_CODE = github.run_number` + `GitHubUpdater.kt` (`instanceFollowRedirects = false`)
+
+ |
+
+---
+
+## 2. Implementation Strategy
+
+### Phase 1: Core Contracts & Zero-Dependency Foundation
+
+* Create a separate `applicationId` (`com.reellits.app`) targeting `compileSdk = 35`, `minSdk = 31`, `targetSdk = 35`, Kotlin 2.0+, JVM 17, AGP 8.7+, `viewBinding = true`, and zero third-party networking/JSON/media libraries.
+* Establish strict interface seams under `core/` (`CinemaLookParams.kt`, `CubeLut.kt`) with zero Android or OpenGL dependencies so heavy modules can later be swapped to Rust/Vulkan without touching the UI shell.
+* Port `CubeLutParser.kt`, `BuiltInFilmLuts.kt`, and `TemplateStore.kt` directly from `phosLit`, extending the JSON schema with `gateWeave`, `imperfectionShake`, `rollingShake`, `flicker`, and `aspectGate`.
+
+
+
+### Phase 2: Camera2 HAL Engine (`CinemaCameraController.kt`)
+
+* Run all `CameraDevice`, `CameraCaptureSession`, and `CaptureRequest` mutations exclusively on a dedicated `HandlerThread` so UI interactions never stall camera control.
+* Drop `RAW_SENSOR` / `DngCreator` surfaces completely during video capture so the HAL is not throttled below 60 fps.
+* Validate the selected FPS (`24`/`30`/`60`) against `CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES` on every physical lens switch, gracefully falling back if a telephoto lens caps at 30 fps.
+* Implement `180°` shutter lock using `CONTROL_AE_MODE_OFF`, setting `SENSOR_EXPOSURE_TIME = 1 / (2 × fps)` and `SENSOR_FRAME_DURATION = 1 / fps`.
+
+
+
+### Phase 3: Shared-Context EGL14 & Shader Pipeline (`CinemaRenderer.kt`)
+
+* Use event-driven `RENDERMODE_WHEN_DIRTY` triggered by `SurfaceTexture.OnFrameAvailableListener` with cached uniform locations, VAO/VBO, and zero per-frame allocations on the GL render thread.
+* **Single-Pass Compute, Dual-Surface Draw:**
+1. Run Passes 1–3 (`1/4`-res separable 9-tap Gaussian ping-pong blur FBOs `fboA ↔ fboB`) **once per frame**, skipping entirely when `halation`, `bloom`, and `clarity` are neutral.
+2. Draw Pass 4 to the **Viewfinder EGLSurface** with `uShowZebra` and `uBeforeAfter` enabled as toggled.
+3. If recording is active, call `eglMakeCurrent(display, codecSurface, codecSurface, context)`, draw Pass 4 with viewfinder overlays forced to `0.0`, stamp `EGLExt.eglPresentationTimeANDROID(display, codecSurface, surfaceTexture.timestamp)`, call `eglSwapBuffers`, and restore `eglMakeCurrent` to the viewfinder surface.
+
+
+* **Motion Math Order Inside Pass 4:**
+1. Compute combined UV offset (`gateWeave` + `imperfectionShake` + `rollingShake`) and apply subtle overscan scaling (`1.0 + (uGateWeave + uImperfectionShake) * 0.012`) **before** any texture sampling.
+2. Run Pre-LUT → 3D LUT → Post-LUT → Film Finish.
+3. Multiply luminance by the temporal `flicker` modulation.
+4. Apply hard `#000000` `AspectGate` letterboxing/pillarboxing last so the viewfinder and `.mp4` export match identically.
+
+
+
+
+
+### Phase 4: Hardware Video/Audio Muxing (`FilmVideoRecorder.kt`)
+
+* Configure `MediaCodec` (`video/avc` H.264, `COLOR_FormatSurface`) and share its input `Surface` as an `EGLSurface` with `CinemaRenderer`.
+* Run a dedicated `AudioRecord` loop (`44.1 kHz` mono PCM → `128 kbps` AAC encoder) on its own thread.
+* Use a muxer drain loop that waits for both video and audio `BUFFER_FLAG_CODEC_CONFIG` buffers before calling `MediaMuxer.start()`.
+* Finalize recordings with atomic `IS_PENDING` MediaStore writes to `DCIM/reelLits/` and write the matching `.json` preset sidecar to `Documents/reelLits/`.
+
+
+
+### Phase 5: UI Shell, Custom Views & CI/CD
+
+* Build `MainActivity.kt` with the unified `CAMERA ↔ PRESET_EDITOR` bottom deck state machine, `windowSoftInputMode="adjustResize"`, and `CLOCK_TICK` haptic detents.
+* Implement zero-dependency custom views (`ToneCurveView`, `ColorWheelView`, `LiveHistogramView`) and the reusable `item_param_row.xml` component inside a height-capped `NestedScrollView` (`~240dp–280dp`).
+* Wire up `GitHubUpdater.kt` (`HttpURLConnection` with `instanceFollowRedirects = false` so the `Authorization` header is never forwarded to the CDN on private-repo 302 redirects) and `FileProvider`, backed by `.github/workflows/build-head.yml`.
+
+
+
+Would you like me to draft the `CinemaLookParams.kt` + GLSL Pass 4 motion shader math next, or turn this entire blueprint into a copy-paste OpenCode / Antigravity oneshot build prompt?

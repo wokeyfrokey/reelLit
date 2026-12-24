@@ -1,0 +1,326 @@
+```markdown
+# reelLits — Consolidated Master Specification
+
+> **Single-Source Blueprint:** Unifies the **phosLit** inherited color/camera/updater DNA, **Apple-inspired dark OLED UI/UX parity**, **motion-picture video pipeline**, **implementation strategy**, and **GitHub CI/CD auto-updater** into one copy-pastable document.
+
+---
+
+## 1. Project Identity & Tech Stack
+
+| Property | Specification |
+| :--- | :--- |
+| **Source Project** | `phosLit` (`com.phoslit.app`) — Android Camera2 + OpenGL ES 3.0 still camera for Samsung Galaxy S24 Ultra |
+| **Target Project** | `reelLits` (`com.reellits.app` — separate `applicationId` so it installs cleanly alongside `phosLit`) |
+| **Language & Tooling** | 100% Kotlin 2.0+, JVM 17, AGP 8.7+, `compileSdk = 35`, `minSdk = 31`, `targetSdk = 35` |
+| **UI Features** | `viewBinding = true`, `buildConfig = true`, zero Compose |
+| **Dependencies** | `core-ktx`, `appcompat`, `material`, `constraintlayout`, `recyclerview`, `lifecycle-runtime-ktx`, `kotlinx-coroutines-android` — **zero third-party networking, JSON, or media libraries** |
+| **CI/CD & Updates** | Rolling `latest` GitHub pre-release (`.github/workflows/build-head.yml`), signed APKs via secrets, `CI_VERSION_CODE = github.run_number`, `GitHubUpdater.kt` (`instanceFollowRedirects = false`) + `FileProvider`[cite: 1] |
+
+---
+
+## 2. Core Architecture & Data Flow
+
+```text
+[Camera2 HAL]
+  │  TEMPLATE_RECORD (1080p / 4K, 16:9)
+  │  EDGE_MODE_OFF, NOISE_REDUCTION_MODE_OFF
+  ▼
+[SurfaceTexture] ──(OnFrameAvailableListener)──► [EGL14 Shared Context]
+                                                        │
+                     ┌──────────────────────────────────┴──────────────────────────────────┐
+                     ▼                                                                     ▼
+          [Passes 1–3: 1/4-Res Blur FBO]                                        (Skipped if halation,
+           Ping-Pong 9-tap Gaussian                                              bloom, clarity == 0)
+           (fboA ↔ fboB)
+                     │
+                     ▼
+          [Pass 4: Full-Res Composite]
+           ├─ UV Transform: Gate Weave + Imperfection Shake + Rolling Shake (+ overscan)
+           ├─ Pre-LUT: Edge CA, 5-tap Sharpen, Light/WB, 256×1 Curve, Halation/Bloom
+           ├─ 3D LUT: 33³ GL_RGB16F trilinear (uIntensity)
+           ├─ Post-LUT: Vibrance, Sat, 8-Band HSL, Split Toning
+           ├─ Film Finish: Animated Grain, Matte Fade, Vignette, Temporal Flicker
+           └─ Aspect Gate Mask: 16:9 / 1.85:1 / 2.39:1 / 4:3 (#000000)
+                     │
+         ┌───────────┴───────────┐
+         ▼                       ▼
+[Viewfinder EGLSurface]   [MediaCodec Input EGLSurface]
+ (Zebras & Before/After    (video/avc H.264, COLOR_FormatSurface)
+  Hold overlays allowed)   (Overlays ALWAYS forced to 0.0)
+                                 │  EGLExt.eglPresentationTimeANDROID(timestamp)
+                                 ▼
+                           [MediaMuxer] ◄── [AudioRecord 44.1kHz PCM → 128kbps AAC]
+                                 │
+                   ┌─────────────┴─────────────┐
+                   ▼                           ▼
+         DCIM/reelLits/*.mp4         Documents/reelLits/*.json
+
+```
+
+### Module Boundaries (`core/` seams kept Android/GL-free for future Rust/Vulkan swap)
+
+| Package | Primary Classes | Responsibility |
+| --- | --- | --- |
+| `core/` | `CinemaLookParams.kt`, `CubeLut.kt` | Immutable grading + motion data contracts; zero Android/GL dependencies |
+| `camera/` | `CinemaCameraController.kt` | Physical lens enumeration (`0.6x`, `1x`, `3x`, `5x`), `CONTROL_ZOOM_RATIO`, FPS validation, `180°` shutter lock |
+| `gl/` | `CinemaRenderer.kt` | EGL14 shared context, VAO/VBO, cached uniforms, `SurfaceTexture`, 1/4-res ping-pong blur FBOs, single-source GLSL shaders (`RENDERMODE_WHEN_DIRTY`) |
+| `video/` | `FilmVideoRecorder.kt` | `MediaCodec` (H.264 `COLOR_FormatSurface`), `AudioRecord` → AAC thread, `MediaMuxer`, atomic `IS_PENDING` MediaStore writes + `.json` sidecar |
+| `lut/` | `CubeLutParser.kt`, `BuiltInFilmLuts.kt` | Async `17³`/`33³`/`65³` `.cube` parsing (`Dispatchers.Default`) + 13 procedural `33³` built-in stocks |
+| `templates/` | `TemplateStore.kt`, `PresetAdapter.kt` | Pure JSON serialization/deserialization extending the `phosLit` schema with motion & aspect-gate fields |
+| `ui/views/` | `ToneCurveView.kt`, `ColorWheelView.kt`, `LiveHistogramView.kt` | Zero-library custom dark-glass inspector views |
+| `updater/` | `GitHubUpdater.kt` | Zero-dependency `HttpURLConnection` self-updater (`instanceFollowRedirects = false`)
+
+ |
+
+### Critical Threading & EGL14 Sync Rules
+
+1. **Camera Thread (`HandlerThread`):** Exclusively handles `CameraDevice`, `CameraCaptureSession`, and `CaptureRequest` updates.
+2. **GL Render Thread:** Exclusively owns `EGLContext`, textures, and FBOs. On `OnFrameAvailableListener`, runs Passes 1–3 **once per frame**, draws Pass 4 to the Viewfinder `EGLSurface`, and—if recording—switches `eglMakeCurrent` to the `MediaCodec` input `EGLSurface`, draws Pass 4 with viewfinder overlays forced to `0.0`, stamps `EGLExt.eglPresentationTimeANDROID(display, codecSurface, surfaceTexture.timestamp)`, swaps buffers, and restores `eglMakeCurrent` to the Viewfinder.
+3. **Audio & Muxer Thread(s):** Dedicated `AudioRecord` → AAC encoder loop; drain loop waits for both video & audio `BUFFER_FLAG_CODEC_CONFIG` before calling `MediaMuxer.start()`.
+4. **Main Thread (UI):** Pure state & telemetry (`viewBinding`), zero per-frame allocations.
+
+
+
+---
+
+## 3. Complete Feature Matrix
+
+### Color, Optics & Grading (1:1 `phosLit` Carry-Over)
+
+* **3D LUT Engine:** `17³`, `33³`, `65³` `.cube` import + 13 procedural trademark-free `33³` stocks (*RAW Clean, 8mm Home Reel, Matinee 35, Tungsten 800, Shoebox 94, Instant Matte, Sunlit 400, Jade Transit, Neon Fluor, Cobalt 98, Overpass Bleach, Rust & Coast, Seaside Air*).
+* **1/4-Res Blur FBOs (Passes 1–3):** Separable 9-tap Gaussian ping-pong (`fboA ↔ fboB`), bypassed whenever `halation`, `bloom`, and `clarity` are neutral.
+* **Pre-LUT:** Edge-only `chromaAberration`, 5-tap unsharp `sharpen`, Light & WB (`exposureEv`, `warmth`, `tint`, `brightness`, `contrast`, `whites`, `blacks`, additive smooth `shadows`/`highlights`, `dehaze`, `clarity`), `256×1` RGBA Tone Curve (`LUMA`, `R`, `G`, `B`), soft-knee `halation` + `bloom`.
+* **LUT:** `GL_TEXTURE_3D` (`GL_RGB16F`, trilinear interpolation) blended by `uIntensity`.
+* **Post-LUT Color:** Skin-safe `vibrance`, global `saturation`, smooth-windowed 8-Band HSL Mixer (`RED` → `MAGENTA`), Split Toning (shadow/highlight hue/sat + balance).
+* **Film Finish:** Luminance-weighted animated `grain` (`grainSize`), `matte fade`, radial `vignette`.
+
+### Video & Motion-Emulation Layer (`reelLits` Additions)
+
+* **Clean Video Stream:** `TEMPLATE_RECORD` 16:9 (`1920×1080` default, optional `3840×2160` 4K), `EDGE_MODE_OFF`, `NOISE_REDUCTION_MODE_OFF`; drops `RAW_SENSOR`/`DngCreator` surfaces to preserve 60 fps.
+* **Frame Rate (`24` / `30` / `60` FPS):** Validated per physical lens against `CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES` with graceful fallback if a telephoto lens caps at 30 fps.
+* **180° Shutter Lock:** Toggles `AUTO` (AE + EV comp) ↔ `180° LOCK` (`CONTROL_AE_MODE_OFF`, `SENSOR_EXPOSURE_TIME = 1 / (2 × fps)` → `1/48s`, `1/60s`, `1/120s`, `SENSOR_FRAME_DURATION = 1 / fps`) plus manual ISO/shutter overrides.
+* **Mechanical Gate Weave (`gateWeave`):** Low-frequency organic X/Y micro-drift (`≤ 0.004` UV amplitude) with subtle overscan (`1.0 + uGateWeave * 0.012`) to prevent black borders.
+* **Handheld / Imperfection Shake & Rolling Shake (`imperfectionShake`, `rollingShake`):** Organic handheld micro-shake plus vertical-row rolling-shutter wobble driven by `vUv.y` and `uTime`.
+* **Light Flickering (`flicker`):** Temporal frame-to-frame luminance breathing (`1.0 + sin(uTime * 1.7) * sin(uTime * 0.63) * uFlicker * 0.045`) + optional subtle high-frequency projector shutter flicker.
+* **Aspect Gate Masks (`AspectGate`):** `16:9` (Full), `1.85:1` (Academy), `2.39:1` (Scope), `4:3` (8mm Reel) rendered identically in viewfinder and `.mp4` export.
+* **Viewfinder-Only Overlays:** Press-and-hold `ORIGINAL` Before/After bypass and Exposure Zebras (`uShowZebra` / `uBeforeAfter` forced to `0.0` on encoder pass).
+* **Atomic Storage & Sidecars:** `IS_PENDING` MediaStore writes to `DCIM/reelLits/reelLits_<ts>.mp4` paired with `.json` recipe sidecar in `Documents/reelLits/`.
+
+
+
+---
+
+## 4. UI/UX Specification (`phosLit` Parity)
+
+### Visual Design Tokens
+
+| Token | Value | Usage |
+| --- | --- | --- |
+| `bg.canvas` | `#000000` | True black OLED background, letterbox/pillarbox |
+| `surface.capsule` | `#1C1C1E` (primary) | Cards, sheets, floating capsules (`12dp–16dp` / `999dp` radius) |
+| `surface.control` | `#2C2C2E` (elevated) | Slider tracks, editable numeric pills, inactive chips |
+| `border.hairline` | `#26FFFFFF` / `#1AFFFFFF` | `1dp` subtle borders on dark-glass surfaces |
+| `accent.primary` | `#FF9F0A` | Warm amber active pills, slider fill, 180° lock, preset ring |
+| `accent.record` | `#FF3B30` | Active recording shutter ring/square & live dot |
+| `text.primary` / `secondary` | `#FFFFFF` / `#A1A1A6` | Tabular numerals (`fontFeatureSettings = "tnum"`) everywhere |
+
+### Spatial Layout & State Machine
+
+```text
+┌─────────────────────────────────────────────┐
+│ [24 FPS] [180°]  ISO 100 1/48s  [+LUT][UPD] │ ← Top Telemetry Bar
+├─────────────────────────────────────────────┤
+│                                             │
+│             LIVE VIEWFINDER                 │ ← Unobstructed preview (zero dimming)
+│     (Hold for Before/After "ORIGINAL")      │    Single tap = AF/AE + EV slider
+│                                             │
+│            [0.6x] (1x) [3x] [5x]            │ ← Floating Lens Switcher Capsule
+├─────────────────────────────────────────────┤
+│           UNIFIED BOTTOM DECK               │ ← CAMERA ↔ PRESET_EDITOR
+│  [Presets Strip w/ Custom Icons & Rings]    │    Back-press closes editor first
+│      [+LUT]      (( ● ))      [EDIT]        │    windowSoftInputMode="adjustResize"
+└─────────────────────────────────────────────┘
+
+```
+
+* **`CAMERA` State:** Horizontal preset carousel (`iconKey` + `accentHex` ring; tap inactive selects, tap active or `EDIT` opens editor) above concentric shutter row flanked by `+LUT` and `EDIT` / last-capture shortcut.
+* **`PRESET_EDITOR` State:** Inline dark-glass sheet (header with icon/accent picker, inline editable preset name, Undo/Redo stack up to 30 steps, Reset Tab / long-press Reset All, `DONE`) + horizontally scrollable segmented tab bar:
+* `LUT` | `Light` | `Curve` | `Color` | `Grading` | `Effects` | `Detail` | `Optics` | `Calib` | **`Motion`**
+
+
+* **`item_param_row.xml`:** Inside height-capped `NestedScrollView` (`~240dp–280dp`), `16dp–20dp` spacing, `#1C1C1E` cards; left label (tap to reset with `CLOCK_TICK` haptic), right editable `#2C2C2E` numeric pill (`tnum`, clamps on Done/focus loss), thin `3dp–4dp` `#FF9F0A` slider (`app:labelBehavior="gone"`).
+* **Custom Views (Zero Libraries):**
+* `ToneCurveView`: Monotone cubic spline, `LUMA|R|G|B`, `Point|Parametric`, tap-add, drag-sculpt, double-tap-remove.
+* `ColorWheelView`: Draggable Hue/Sat wheel + Luminance slider (`Shadows|Midtones|Highlights|Global`, `Blending`, `Balance`).
+* `LiveHistogramView`: 256-bin RGB + Luma (`~10–12 fps`), clickable Shadow/Highlight clipping triangles toggling viewfinder zebras.
+
+
+
+---
+
+## 5. GitHub CI/CD Auto-Updater & Keystore Signing
+
+### Required GitHub Secrets (`Settings → Secrets and variables → Actions`)
+
+* `RELEASE_KEYSTORE_BASE64` — base64-encoded `.jks` (`base64 -w 0 release.jks`)
+* `RELEASE_KEYSTORE_PASSWORD`
+* `RELEASE_KEY_ALIAS`
+* `RELEASE_KEY_PASSWORD`
+
+### `.github/workflows/build-head.yml`
+
+```yaml
+name: Build & Publish Latest APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Decode Keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: echo "$KEYSTORE_B64" | base64 -d > app/release.jks
+
+      - name: Build Signed Release APK
+        env:
+          CI_VERSION_CODE: ${{ github.run_number }}
+          GIT_SHA: ${{ github.sha }}
+          KEYSTORE_PATH: release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Rename APK
+        run: mv app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/reelLits-latest.apk
+
+      - name: Publish Rolling "latest" Pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "reelLits Latest (${{ github.sha }})"
+          prerelease: true
+          make_latest: "false"
+          body: |
+            Automated build from commit `${{ github.sha }}`.
+            Build number (`versionCode`): `${{ github.run_number }}`
+          files: app/build/outputs/apk/release/reelLits-latest.apk
+
+```
+
+### `GitHubUpdater.kt` Security Rule
+
+* Query `GET https://api.github.com/repos/<OWNER>/<REPO>/releases/tags/latest` and compare remote `versionCode` against `BuildConfig.VERSION_CODE`.
+* On download, set **`instanceFollowRedirects = false`** on the first `HttpURLConnection`, extract the `302` `Location` header, and stream the APK from the CDN **without** forwarding the `Authorization` header. Install via `FileProvider` with `REQUEST_INSTALL_PACKAGES`.
+
+
+
+---
+
+## 6. `.gitignore` & Repository Layout
+
+```gitignore
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+.gradle/
+build/
+app/build/
+*/build/
+captures/
+.externalNativeBuild/
+.cxx/
+local.properties
+*.jks
+*.keystore
+*.pepk
+*.p12
+*.pem
+app/release.jks
+keystore.properties
+github.properties
+.idea/
+*.iml
+.navigation/
+misc.xml
+deploymentTargetDropDown.xml
+render.experimental.xml
+workspace.xml
+tasks.xml
+usage.statistics.xml
+assetWizardSettings.xml
+*.log
+*.hprof
+hs_err_pid*
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+*.mp4
+*.cube
+
+```
+
+```text
+reelLits/
+├── .github/workflows/build-head.yml
+├── .gitignore
+├── settings.gradle.kts
+├── build.gradle.kts
+├── gradle.properties
+├── gradlew / gradlew.bat
+├── gradle/wrapper/
+└── app/
+    ├── build.gradle.kts
+    └── src/main/
+        ├── AndroidManifest.xml
+        ├── res/
+        │   ├── layout/ (activity_main.xml, item_param_row.xml, ...)
+        │   ├── values/ (colors.xml, strings.xml, themes.xml)
+        │   └── xml/file_paths.xml
+        └── java/com/reellits/app/
+            ├── MainActivity.kt
+            ├── core/      (CinemaLookParams.kt, CubeLut.kt)
+            ├── camera/    (CinemaCameraController.kt)
+            ├── gl/        (CinemaRenderer.kt)
+            ├── video/     (FilmVideoRecorder.kt)
+            ├── lut/       (CubeLutParser.kt, BuiltInFilmLuts.kt)
+            ├── templates/ (TemplateStore.kt, PresetAdapter.kt)
+            ├── ui/views/  (ToneCurveView.kt, ColorWheelView.kt, LiveHistogramView.kt)
+            └── updater/   (GitHubUpdater.kt)
+
+```
+
+---
+
+## 7. Phased Implementation Plan
+
+1. **Phase 1 — Foundation:** Scaffold `com.reellits.app`, zero-dependency Gradle config, `core/` contracts (`CinemaLookParams.kt`, `CubeLut.kt`), and port `CubeLutParser`, `BuiltInFilmLuts`, and `TemplateStore`.
+2. **Phase 2 — Camera2 Engine:** Build `CinemaCameraController.kt` on a dedicated `HandlerThread` (`TEMPLATE_RECORD`, lens enumeration, FPS validation, `180°` shutter lock).
+3. **Phase 3 — EGL14 & Shaders:** Build `CinemaRenderer.kt` with shared-context `EGL14`, 1/4-res blur FBOs, single-source GLSL grading + motion layer (`gateWeave`, `imperfectionShake`, `rollingShake`, `flicker`, `AspectGate`), and dual-surface rendering.
+4. **Phase 4 — Video/Audio Muxing:** Build `FilmVideoRecorder.kt` (`MediaCodec` H.264 + `AudioRecord` AAC + `MediaMuxer` + atomic `IS_PENDING` MediaStore writes + `.json` sidecar).
+5. **Phase 5 — UI & Self-Updater:** Build `MainActivity.kt`, `CAMERA ↔ PRESET_EDITOR` bottom deck, `item_param_row.xml`, custom views (`ToneCurveView`, `ColorWheelView`, `LiveHistogramView`), `GitHubUpdater.kt`, and `FileProvider`.
+
+
+
+```
+
+```
