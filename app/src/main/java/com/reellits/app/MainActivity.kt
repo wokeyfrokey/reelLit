@@ -143,6 +143,50 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val presetImportLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        lifecycleScope.launch {
+            val stream = contentResolver.openInputStream(uri) ?: return@launch
+            val result = stream.use { PresetArchive.importFrom(this@MainActivity, it) }
+            result.onSuccess { imported ->
+                imported.customLut?.let { lut ->
+                    customLuts[lut.id] = lut
+                    renderer.uploadLut(lut)
+                }
+                presets.add(imported.params)
+                templateStore.saveAll(presets)
+                activePreset = imported.params
+                uploadCurrentLut()
+                renderer.setParams(activePreset)
+                updateFormatPill()
+                presetAdapter.submit(presets, activePreset.id)
+                b.overflowDrawer.visibility = View.GONE
+                Toast.makeText(this@MainActivity, "Imported ${imported.params.name}", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(this@MainActivity, "Import failed: ${it.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private val presetExportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        lifecycleScope.launch {
+            runCatching {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    PresetArchive.exportTo(out, activePreset)
+                } ?: error("Could not open output stream")
+            }.onSuccess {
+                Toast.makeText(this@MainActivity, "Exported ${activePreset.name}.phoslit", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(this@MainActivity, "Export failed: ${it.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         b = ActivityMainBinding.inflate(layoutInflater)
@@ -303,17 +347,85 @@ class MainActivity : AppCompatActivity() {
             b.drawerCompare.text = if (compareEnabled) "RAW Compare: ON" else "Before / After"
         }
 
-        b.btnDockLut.setOnClickListener { launchLutPicker(it) }
+        b.btnCloseSettings.setOnClickListener {
+            haptic(it)
+            b.overflowDrawer.visibility = View.GONE
+        }
 
-        b.btnUpdateBadge.setOnClickListener { view ->
+        b.btnSettingsNewPreset.setOnClickListener { view ->
             haptic(view)
-            val info = pendingUpdate ?: return@setOnClickListener
+            val newId = "custom_${java.util.UUID.randomUUID().toString().take(8)}"
+            val created = CinemaLookParams(
+                id = newId,
+                name = "New Look ${presets.size + 1}",
+                iconKey = "cinema",
+                accentHex = "#FF9F0A"
+            )
+            presets.add(created)
+            templateStore.saveAll(presets)
+            activePreset = created
+            undoStack.clear()
+            redoStack.clear()
+            uploadCurrentLut()
+            renderer.setParams(activePreset)
+            updateFormatPill()
+            presetAdapter.submit(presets, activePreset.id)
+            b.overflowDrawer.visibility = View.GONE
+            setDockState(DockState.PRESET_EDITOR)
+        }
+
+        b.btnSettingsDuplicatePreset.setOnClickListener { view ->
+            haptic(view)
+            val dupId = "custom_${java.util.UUID.randomUUID().toString().take(8)}"
+            val cloned = activePreset.copy(id = dupId, name = "${activePreset.name} Copy")
+            presets.add(cloned)
+            templateStore.saveAll(presets)
+            activePreset = cloned
+            undoStack.clear()
+            redoStack.clear()
+            uploadCurrentLut()
+            renderer.setParams(activePreset)
+            updateFormatPill()
+            presetAdapter.submit(presets, activePreset.id)
+            b.overflowDrawer.visibility = View.GONE
+            setDockState(DockState.PRESET_EDITOR)
+        }
+
+        b.btnSettingsImportPreset.setOnClickListener { view ->
+            haptic(view)
+            presetImportLauncher.launch(arrayOf("*/*"))
+        }
+
+        b.btnSettingsExportPreset.setOnClickListener { view ->
+            haptic(view)
+            val safeName = activePreset.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            presetExportLauncher.launch("$safeName.phoslit")
+        }
+
+        b.btnSettingsImportLut.setOnClickListener { view ->
+            b.overflowDrawer.visibility = View.GONE
+            launchLutPicker(view)
+        }
+
+        b.settingsUpdateStatus.text = "Version ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_SHA})"
+        b.btnSettingsCheckUpdate.setOnClickListener { view ->
+            haptic(view)
+            checkForUpdates(manual = true)
+        }
+
+        val installPending = View.OnClickListener { view ->
+            haptic(view)
+            val info = pendingUpdate ?: return@OnClickListener
             Toast.makeText(this, "Downloading build ${info.remoteVersionCode}...", Toast.LENGTH_SHORT).show()
             lifecycleScope.launch {
                 GitHubUpdater.downloadAndInstall(this@MainActivity, info)
                     .onFailure { Toast.makeText(this@MainActivity, "Update failed: ${it.message}", Toast.LENGTH_LONG).show() }
             }
         }
+        b.btnSettingsInstallUpdate.setOnClickListener(installPending)
+        b.btnUpdateBadge.setOnClickListener(installPending)
+
+        b.btnDockLut.setOnClickListener { launchLutPicker(it) }
     }
 
     private fun updateFormatPill(fpsOverride: Int? = null) {
@@ -1405,13 +1517,25 @@ class MainActivity : AppCompatActivity() {
         lutPickerLauncher.launch(arrayOf("*/*"))
     }
 
-    private fun checkForUpdates() {
+    private fun checkForUpdates(manual: Boolean = false) {
+        if (manual) {
+            b.settingsUpdateStatus.text = "Checking for updates…"
+            b.settingsUpdateStatus.setTextColor(SECONDARY)
+        }
         lifecycleScope.launch {
             val info = GitHubUpdater.checkForUpdate()
             if (info != null) {
                 pendingUpdate = info
                 b.btnUpdateBadge.visibility = View.VISIBLE
                 b.btnUpdateBadge.text = "↑${info.remoteVersionCode}"
+                b.btnSettingsInstallUpdate.visibility = View.VISIBLE
+                b.btnSettingsInstallUpdate.text = "Install #${info.remoteVersionCode}"
+                b.settingsUpdateStatus.text = "Update available: build #${info.remoteVersionCode} (${info.remoteSha})"
+                b.settingsUpdateStatus.setTextColor(AMBER)
+            } else if (manual) {
+                b.btnSettingsInstallUpdate.visibility = View.GONE
+                b.settingsUpdateStatus.text = "Up to date — ${BuildConfig.VERSION_NAME}"
+                b.settingsUpdateStatus.setTextColor(WHITE)
             }
         }
     }
