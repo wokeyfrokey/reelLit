@@ -10,7 +10,8 @@ import com.reellits.app.databinding.ItemPresetCardBinding
 
 class PresetAdapter(
     private val onTapInactive: (CinemaLookParams) -> Unit,
-    private val onTapActive: (CinemaLookParams) -> Unit
+    private val onTapActive: (CinemaLookParams) -> Unit,
+    private val onTapAdd: () -> Unit
 ) : RecyclerView.Adapter<PresetAdapter.VH>() {
 
     private var items: List<CinemaLookParams> = emptyList()
@@ -30,16 +31,22 @@ class PresetAdapter(
     }
 
     override fun onBindViewHolder(holder: VH, position: Int) {
-        val item = items[position]
-        holder.bind(item, item.id == selectedId)
+        if (position == items.size) {
+            holder.bindAdd()
+        } else {
+            val item = items[position]
+            holder.bind(item, item.id == selectedId)
+        }
     }
 
-    override fun getItemCount(): Int = items.size
+    // +1 trailing "+" add-preset pill (matching phosLit)
+    override fun getItemCount(): Int = items.size + 1
 
     inner class VH(private val b: ItemPresetCardBinding) : RecyclerView.ViewHolder(b.root) {
         fun bind(preset: CinemaLookParams, isSelected: Boolean) {
             b.presetName.text = preset.name
             b.presetGlyph.text = glyphFor(preset.iconKey)
+            b.presetGlyph.textSize = 11f
 
             val accentColor = runCatching { Color.parseColor(preset.accentHex) }
                 .getOrDefault(0xFFFF9F0A.toInt())
@@ -59,6 +66,20 @@ class PresetAdapter(
             b.root.setOnClickListener {
                 if (isSelected) onTapActive(preset) else onTapInactive(preset)
             }
+        }
+
+        fun bindAdd() {
+            b.presetName.text = "New"
+            b.presetGlyph.text = "+"
+            b.presetGlyph.textSize = 20f
+            b.presetGlyph.setTextColor(0xFFFF9F0A.toInt())
+            b.presetName.setTextColor(0xFFA1A1A6.toInt())
+            b.presetRing.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xFF1C1C1E.toInt())
+                setStroke(dp(1), 0x66FF9F0A)
+            }
+            b.root.setOnClickListener { onTapAdd() }
         }
 
         private fun dp(v: Int): Int = (v * b.root.resources.displayMetrics.density).toInt()

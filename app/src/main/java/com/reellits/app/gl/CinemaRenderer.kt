@@ -81,6 +81,8 @@ class CinemaRenderer(
     private var uBlurDir = -1
     private var uBlurIsOes = -1
     private var uBlurThreshold = -1
+    private var uBlurStMatrix = -1
+    private var uBlurContentScale = -1
 
     private var uOesTex = -1
     private var uBlurInputTex = -1
@@ -378,6 +380,8 @@ class CinemaRenderer(
         uBlurDir = GLES30.glGetUniformLocation(blurProgram, "uDir")
         uBlurIsOes = GLES30.glGetUniformLocation(blurProgram, "uIsOes")
         uBlurThreshold = GLES30.glGetUniformLocation(blurProgram, "uThreshold")
+        uBlurStMatrix = GLES30.glGetUniformLocation(blurProgram, "uStMatrix")
+        uBlurContentScale = GLES30.glGetUniformLocation(blurProgram, "uContentScale")
 
         compositeProgram = createProgram(QUAD_VERTEX_SHADER, PASS4_FRAGMENT_SHADER)
         uOesTex = GLES30.glGetUniformLocation(compositeProgram, "uOesTex")
@@ -524,6 +528,19 @@ class CinemaRenderer(
         GLES30.glViewport(0, 0, blurWidth, blurHeight)
 
         // Pass 1: Extract bright highlights & blur horizontally into fboA
+        // Apply the exact same uContentScale + uStMatrix as Pass 4 so halation/bloom
+        // align pixel-for-pixel with the oriented, cropped live image.
+        val vfAspect = viewfinderWidth.toFloat() / viewfinderHeight.toFloat()
+        val streamAspect = 9f / 16f
+        val blurScaleX: Float
+        val blurScaleY: Float
+        if (vfAspect < streamAspect) {
+            blurScaleX = vfAspect / streamAspect
+            blurScaleY = 1f
+        } else {
+            blurScaleX = 1f
+            blurScaleY = streamAspect / vfAspect
+        }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blurFboA)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
@@ -532,6 +549,8 @@ class CinemaRenderer(
         GLES30.glUniform2f(uBlurTexel, 1f / blurWidth, 1f / blurHeight)
         GLES30.glUniform2f(uBlurDir, 1f, 0f)
         GLES30.glUniform1i(uBlurIsOes, 1)
+        GLES30.glUniformMatrix4fv(uBlurStMatrix, 1, false, stMatrix, 0)
+        GLES30.glUniform2f(uBlurContentScale, blurScaleX, blurScaleY)
         GLES30.glUniform1f(uBlurThreshold, if (params.clarity != 0f || params.lensSoftness > 0.001f) 0.0f else 0.78f)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
@@ -892,10 +911,19 @@ uniform vec2 uTexel;
 uniform vec2 uDir;
 uniform int uIsOes;
 uniform float uThreshold;
+uniform mat4 uStMatrix;
+uniform vec2 uContentScale;
 
 vec3 fetch(vec2 uv) {
     vec2 c = clamp(uv, 0.0, 1.0);
-    vec3 col = (uIsOes == 1) ? texture(uOesFallback, c).rgb : texture(uTex, c).rgb;
+    vec3 col;
+    if (uIsOes == 1) {
+        vec2 sc = (c - 0.5) * uContentScale + 0.5;
+        vec2 t = (uStMatrix * vec4(clamp(sc, 0.0, 1.0), 0.0, 1.0)).xy;
+        col = texture(uOesFallback, clamp(t, 0.0, 1.0)).rgb;
+    } else {
+        col = texture(uTex, c).rgb;
+    }
     if (uThreshold > 0.0) {
         float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
         float knee = smoothstep(uThreshold, 0.98, l);

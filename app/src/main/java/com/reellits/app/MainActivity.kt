@@ -354,24 +354,7 @@ class MainActivity : AppCompatActivity() {
 
         b.btnSettingsNewPreset.setOnClickListener { view ->
             haptic(view)
-            val newId = "custom_${java.util.UUID.randomUUID().toString().take(8)}"
-            val created = CinemaLookParams(
-                id = newId,
-                name = "New Look ${presets.size + 1}",
-                iconKey = "cinema",
-                accentHex = "#FF9F0A"
-            )
-            presets.add(created)
-            templateStore.saveAll(presets)
-            activePreset = created
-            undoStack.clear()
-            redoStack.clear()
-            uploadCurrentLut()
-            renderer.setParams(activePreset)
-            updateFormatPill()
-            presetAdapter.submit(presets, activePreset.id)
-            b.overflowDrawer.visibility = View.GONE
-            setDockState(DockState.PRESET_EDITOR)
+            createNewPresetAndEdit()
         }
 
         b.btnSettingsDuplicatePreset.setOnClickListener { view ->
@@ -718,6 +701,10 @@ class MainActivity : AppCompatActivity() {
             onTapActive = {
                 haptic(b.presetRecycler)
                 setDockState(DockState.PRESET_EDITOR)
+            },
+            onTapAdd = {
+                haptic(b.presetRecycler)
+                createNewPresetAndEdit()
             }
         )
         b.presetRecycler.layoutManager = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
@@ -1499,6 +1486,28 @@ class MainActivity : AppCompatActivity() {
         updateFormatPill()
         b.editorPresetName.setText(activePreset.name)
         renderTabContent()
+    }
+
+    private fun createNewPresetAndEdit() {
+        val newId = "custom_${java.util.UUID.randomUUID().toString().take(8)}"
+        val created = CinemaLookParams(
+            id = newId,
+            name = "New Look ${presets.size + 1}",
+            iconKey = "cinema",
+            accentHex = "#FF9F0A"
+        )
+        presets.add(created)
+        templateStore.saveAll(presets)
+        activePreset = created
+        undoStack.clear()
+        redoStack.clear()
+        uploadCurrentLut()
+        renderer.setParams(activePreset)
+        updateFormatPill()
+        presetAdapter.submit(presets, activePreset.id)
+        b.presetRecycler.scrollToPosition(presets.size)
+        b.overflowDrawer.visibility = View.GONE
+        setDockState(DockState.PRESET_EDITOR)
     }
 
     private fun persistActivePreset() {
