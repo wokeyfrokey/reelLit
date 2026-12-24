@@ -33,6 +33,8 @@ import com.reellits.app.core.CubeLut
 import com.reellits.app.core.CurveChannel
 import com.reellits.app.core.HslAdjustment
 import com.reellits.app.core.HslBand
+import com.reellits.app.core.LightLeakEdge
+import com.reellits.app.core.LightLeakTone
 import com.reellits.app.core.ReelCadence
 import com.reellits.app.databinding.ActivityMainBinding
 import com.reellits.app.databinding.ItemParamRowBinding
@@ -105,6 +107,7 @@ class MainActivity : AppCompatActivity() {
     private var audioEnabled = true
     private var compareEnabled = false
     private var afLocked = false
+    private var lightLeaksExpanded = false
     private var pendingUpdate: GitHubUpdater.UpdateInfo? = null
     private var activeLenses: List<CinemaCameraController.PhysicalLens> = emptyList()
     private var activeLensIdx = 0
@@ -799,8 +802,187 @@ class MainActivity : AppCompatActivity() {
                     updateActivePreset(true) { it.copy(aspectGate = AspectGate.entries[idx]) }
                     renderTabContent()
                 }
+                addSuper8LightLeaksCard(p)
             }
         }
+    }
+
+    private fun addSuper8LightLeaksCard(p: CinemaLookParams) {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_card)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(16)
+            }
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(36)
+        }
+        val title = TextView(this).apply {
+            text = "Super 8mm Light Leaks"
+            textSize = 13f
+            setTextColor(WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val pct = (p.lightLeakIntensity * 100f).roundToInt()
+        val statusPill = TextView(this).apply {
+            text = if (pct > 0) "$pct%" else "OFF"
+            textSize = 11f
+            fontFeatureSettings = "tnum"
+            setTextColor(if (pct > 0) AMBER else SECONDARY)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            setBackgroundResource(R.drawable.bg_pill_control)
+        }
+        val chevron = TextView(this).apply {
+            text = if (lightLeaksExpanded) "▾" else "▸"
+            textSize = 14f
+            setTextColor(SECONDARY)
+            setPadding(dp(8), 0, dp(2), 0)
+        }
+        header.addView(title)
+        header.addView(statusPill)
+        header.addView(chevron)
+        header.setOnClickListener {
+            haptic(it)
+            lightLeaksExpanded = !lightLeaksExpanded
+            renderTabContent()
+        }
+        card.addView(header)
+
+        if (lightLeaksExpanded) {
+            val container = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(10), 0, 0)
+            }
+            addParamRowInto(container, "Intensity", p.lightLeakIntensity, 0f, 1f, 0f) { v ->
+                updateActivePreset(false) { it.copy(lightLeakIntensity = v) }
+                val np = (v * 100f).roundToInt()
+                statusPill.text = if (np > 0) "$np%" else "OFF"
+                statusPill.setTextColor(if (np > 0) AMBER else SECONDARY)
+            }
+            addParamRowInto(container, "Frequency", p.lightLeakFrequency, 0f, 1f, 0.35f) { v ->
+                updateActivePreset(false) { it.copy(lightLeakFrequency = v) }
+            }
+            addParamRowInto(container, "Speed", p.lightLeakSpeed, 0f, 1f, 0.4f) { v ->
+                updateActivePreset(false) { it.copy(lightLeakSpeed = v) }
+            }
+            addSegmentedRowInto(container, LightLeakEdge.entries.map { it.label }, p.lightLeakEdge.ordinal) { idx ->
+                updateActivePreset(true) { it.copy(lightLeakEdge = LightLeakEdge.entries[idx]) }
+                renderTabContent()
+            }
+            addSegmentedRowInto(container, LightLeakTone.entries.map { it.label }, p.lightLeakTone.ordinal) { idx ->
+                updateActivePreset(true) { it.copy(lightLeakTone = LightLeakTone.entries[idx]) }
+                renderTabContent()
+            }
+            card.addView(container)
+        }
+        b.editorContent.addView(card)
+    }
+
+    private fun addSegmentedRowInto(target: LinearLayout, labels: List<String>, selectedIndex: Int, onSelect: (Int) -> Unit) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        labels.forEachIndexed { idx, label ->
+            val active = idx == selectedIndex
+            val chip = TextView(this).apply {
+                text = label
+                textSize = 11f
+                gravity = Gravity.CENTER
+                minHeight = dp(34)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                setTextColor(if (active) 0xFF000000.toInt() else WHITE)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(8).toFloat()
+                    setColor(if (active) AMBER else 0xFF2C2C2E.toInt())
+                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < labels.lastIndex) marginEnd = dp(4)
+                }
+                setOnClickListener {
+                    haptic(it)
+                    onSelect(idx)
+                }
+            }
+            row.addView(chip)
+        }
+        target.addView(row)
+    }
+
+    private fun addParamRowInto(
+        target: LinearLayout,
+        label: String,
+        initial: Float,
+        min: Float,
+        max: Float,
+        neutral: Float,
+        onChange: (Float) -> Unit
+    ) {
+        val row = ItemParamRowBinding.inflate(layoutInflater, target, false)
+        row.paramLabel.text = label
+        row.paramSlider.valueFrom = min
+        row.paramSlider.valueTo = max
+        row.paramSlider.value = initial.coerceIn(min, max)
+        row.paramValue.setText(formatValue(initial))
+
+        var suppressTextWatcher = false
+        row.paramSlider.addOnChangeListener { _, value, fromUser ->
+            if (fromUser) {
+                suppressTextWatcher = true
+                row.paramValue.setText(formatValue(value))
+                suppressTextWatcher = false
+                onChange(value)
+            }
+        }
+        row.paramSlider.addOnSliderTouchListener(object : com.google.android.material.slider.Slider.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: com.google.android.material.slider.Slider) {
+                pushUndoSnapshot()
+            }
+            override fun onStopTrackingTouch(slider: com.google.android.material.slider.Slider) = Unit
+        })
+        row.paramLabel.setOnClickListener {
+            haptic(it)
+            pushUndoSnapshot()
+            row.paramSlider.value = neutral
+            row.paramValue.setText(formatValue(neutral))
+            onChange(neutral)
+        }
+        val commitPill = {
+            if (!suppressTextWatcher) {
+                val parsed = row.paramValue.text.toString().toFloatOrNull()
+                if (parsed != null) {
+                    val clamped = parsed.coerceIn(min, max)
+                    pushUndoSnapshot()
+                    row.paramSlider.value = clamped
+                    row.paramValue.setText(formatValue(clamped))
+                    onChange(clamped)
+                } else {
+                    row.paramValue.setText(formatValue(row.paramSlider.value))
+                }
+            }
+        }
+        row.paramValue.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                commitPill()
+                clearKeyboard()
+                true
+            } else false
+        }
+        row.paramValue.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) commitPill()
+        }
+        target.addView(row.root)
     }
 
     private fun addLutSelectorStrip() {
@@ -979,7 +1161,12 @@ class MainActivity : AppCompatActivity() {
                     flicker = 0f, aspectGate = AspectGate.FULL_16_9,
                     reelCadence = ReelCadence.NATIVE,
                     frameOffsetJitter = 0f,
-                    frameLineSlip = 0f
+                    frameLineSlip = 0f,
+                    lightLeakIntensity = 0f,
+                    lightLeakFrequency = 0.35f,
+                    lightLeakSpeed = 0.4f,
+                    lightLeakEdge = LightLeakEdge.LEFT,
+                    lightLeakTone = LightLeakTone.AMBER_BURN
                 )
             }
         }

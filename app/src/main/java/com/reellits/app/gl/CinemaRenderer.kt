@@ -140,6 +140,11 @@ class CinemaRenderer(
     private var uReelFps = -1
     private var uFrameOffsetJitter = -1
     private var uFrameLineSlip = -1
+    private var uLightLeakIntensity = -1
+    private var uLightLeakFrequency = -1
+    private var uLightLeakSpeed = -1
+    private var uLightLeakEdge = -1
+    private var uLightLeakTone = -1
     private var uShowZebra = -1
     private var uBeforeAfter = -1
     private var uCompareSplitX = -1
@@ -433,6 +438,11 @@ class CinemaRenderer(
         uReelFps = GLES30.glGetUniformLocation(compositeProgram, "uReelFps")
         uFrameOffsetJitter = GLES30.glGetUniformLocation(compositeProgram, "uFrameOffsetJitter")
         uFrameLineSlip = GLES30.glGetUniformLocation(compositeProgram, "uFrameLineSlip")
+        uLightLeakIntensity = GLES30.glGetUniformLocation(compositeProgram, "uLightLeakIntensity")
+        uLightLeakFrequency = GLES30.glGetUniformLocation(compositeProgram, "uLightLeakFrequency")
+        uLightLeakSpeed = GLES30.glGetUniformLocation(compositeProgram, "uLightLeakSpeed")
+        uLightLeakEdge = GLES30.glGetUniformLocation(compositeProgram, "uLightLeakEdge")
+        uLightLeakTone = GLES30.glGetUniformLocation(compositeProgram, "uLightLeakTone")
         uShowZebra = GLES30.glGetUniformLocation(compositeProgram, "uShowZebra")
         uBeforeAfter = GLES30.glGetUniformLocation(compositeProgram, "uBeforeAfter")
         uCompareSplitX = GLES30.glGetUniformLocation(compositeProgram, "uCompareSplitX")
@@ -522,7 +532,7 @@ class CinemaRenderer(
         GLES30.glUniform2f(uBlurTexel, 1f / blurWidth, 1f / blurHeight)
         GLES30.glUniform2f(uBlurDir, 1f, 0f)
         GLES30.glUniform1i(uBlurIsOes, 1)
-        GLES30.glUniform1f(uBlurThreshold, if (params.clarity != 0f) 0.0f else 0.55f)
+        GLES30.glUniform1f(uBlurThreshold, if (params.clarity != 0f || params.lensSoftness > 0.001f) 0.0f else 0.78f)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
         // Pass 2: Vertical blur fboA -> fboB
@@ -660,6 +670,11 @@ class CinemaRenderer(
         GLES30.glUniform1f(uReelFps, effectiveReelFps)
         GLES30.glUniform1f(uFrameOffsetJitter, params.frameOffsetJitter)
         GLES30.glUniform1f(uFrameLineSlip, params.frameLineSlip)
+        GLES30.glUniform1f(uLightLeakIntensity, params.lightLeakIntensity)
+        GLES30.glUniform1f(uLightLeakFrequency, params.lightLeakFrequency)
+        GLES30.glUniform1f(uLightLeakSpeed, params.lightLeakSpeed)
+        GLES30.glUniform1i(uLightLeakEdge, params.lightLeakEdge.ordinal)
+        GLES30.glUniform1i(uLightLeakTone, params.lightLeakTone.ordinal)
 
         GLES30.glUniform1f(uShowZebra, showZebra)
         GLES30.glUniform1f(uBeforeAfter, beforeAfter)
@@ -869,7 +884,7 @@ vec3 fetch(vec2 uv) {
     vec3 col = (uIsOes == 1) ? texture(uOesFallback, c).rgb : texture(uTex, c).rgb;
     if (uThreshold > 0.0) {
         float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
-        float knee = smoothstep(uThreshold, uThreshold + 0.35, l);
+        float knee = smoothstep(uThreshold, 0.98, l);
         col *= knee;
     }
     return col;
@@ -958,6 +973,11 @@ uniform float uFlicker;
 uniform float uReelFps;
 uniform float uFrameOffsetJitter;
 uniform float uFrameLineSlip;
+uniform float uLightLeakIntensity;
+uniform float uLightLeakFrequency;
+uniform float uLightLeakSpeed;
+uniform int uLightLeakEdge;
+uniform int uLightLeakTone;
 
 uniform float uShowZebra;
 uniform float uBeforeAfter;
@@ -1039,6 +1059,47 @@ vec2 applySuper8ReelMotion(vec2 uv, out float frameLineMask) {
     return clamp(outUv, 0.0, 1.0);
 }
 
+vec3 applySuper8LightLeak(vec3 color, vec2 uv, float t) {
+    if (uLightLeakIntensity <= 0.001) return color;
+
+    float speed = mix(0.6, 3.8, uLightLeakSpeed);
+    float phase = t * speed;
+
+    float wave = sin(phase * 0.73) * sin(phase * 1.91 + 1.3);
+    float threshold = mix(0.85, 0.05, uLightLeakFrequency);
+    float pulse = smoothstep(threshold, 1.0, wave * 0.5 + 0.5);
+    if (pulse <= 0.001) return color;
+
+    float driftY = 0.5 + 0.35 * sin(phase * 0.53);
+    float driftX = 0.5 + 0.35 * cos(phase * 0.47);
+    vec2 origin = vec2(0.0, driftY);
+    if (uLightLeakEdge == 1) {
+        origin = vec2(1.0, driftY);
+    } else if (uLightLeakEdge == 2) {
+        origin = vec2(driftX, (sin(phase * 0.31) > 0.0) ? 0.0 : 1.0);
+    } else if (uLightLeakEdge == 3) {
+        float pick = fract(sin(floor(phase * 0.25) * 12.9898) * 43758.5453);
+        origin = (pick < 0.5) ? vec2(0.0, driftY) : vec2(1.0, driftY);
+    }
+
+    vec2 d = (uv - origin) * vec2(1.15, 0.75);
+    float blob = exp(-dot(d, d) * 4.5);
+    float core = exp(-dot(d, d) * 14.0);
+
+    vec3 outerCol = vec3(1.0, 0.28, 0.04); // Amber Burn
+    vec3 coreCol  = vec3(1.0, 0.78, 0.25);
+    if (uLightLeakTone == 1) {             // Solar
+        outerCol = vec3(1.0, 0.55, 0.08);
+        coreCol  = vec3(1.0, 0.96, 0.65);
+    } else if (uLightLeakTone == 2) {      // Magenta Bleed
+        outerCol = vec3(0.95, 0.12, 0.35);
+        coreCol  = vec3(1.0, 0.55, 0.35);
+    }
+
+    vec3 leak = (outerCol * blob + coreCol * core * 0.6) * pulse * uLightLeakIntensity;
+    return 1.0 - (1.0 - color) * (1.0 - clamp(leak, 0.0, 1.0));
+}
+
 void main() {
     // Viewfinder-only Before/After bypass
     if (uBeforeAfter > 0.5) {
@@ -1117,7 +1178,12 @@ void main() {
         vec3 blurCol = texture(uBlurTex, clamp(uv, 0.0, 1.0)).rgb;
         col += (col - blurCol) * (uClarity * 0.45);
         col = mix(col, blurCol, uLensSoftness * 0.55);
-        col += blurCol * vec3(1.15, 0.42, 0.20) * (uHalation * 0.65);
+        if (uHalation > 0.001) {
+            float blurLuma = dot(blurCol, vec3(0.2126, 0.7152, 0.0722));
+            vec3 halationTint = vec3(1.0, 0.22, 0.05);
+            vec3 halo = blurLuma * halationTint * (uHalation * 0.85);
+            col = 1.0 - (1.0 - col) * (1.0 - clamp(halo, 0.0, 1.0));
+        }
         col += blurCol * (uBloom * 0.55);
     }
 
@@ -1209,13 +1275,21 @@ void main() {
     // Matte Fade
     col = mix(col, vec3(0.06, 0.06, 0.07) + col * 0.86, uFade);
 
-    // Radial Vignette
-    float dVig = distance(vUv, vec2(0.5)) * 1.414;
-    col *= 1.0 - smoothstep(0.45, 1.2, dVig) * uVignette * 0.65;
+    // Radial Vignette (aspect-corrected lens oval: inner 0.35 -> corner 0.78)
+    if (uVignette > 0.001) {
+        vec2 vigCentered = vUv - 0.5;
+        vigCentered.x *= (uSurfaceAspect / 1.7778);
+        float vigDist = length(vigCentered);
+        float vigFalloff = smoothstep(0.35, 0.78, vigDist);
+        col *= clamp(1.0 - (vigFalloff * uVignette * 0.85), 0.0, 1.0);
+    }
 
     // Temporal Light Flicker
     float flickerMod = 1.0 + sin(uTime * 1.7) * sin(uTime * 0.63) * uFlicker * 0.045;
     col *= flickerMod;
+
+    // Super 8mm Light Leaks (screen blend before frame-line & Aspect Gate masks)
+    col = applySuper8LightLeak(clamp(col, 0.0, 1.0), vUv, uTime);
 
     col = clamp(col, 0.0, 1.0);
 

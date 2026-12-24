@@ -21,6 +21,19 @@ enum class ReelCadence(val label: String, val fps: Float) {
     SILENT_16("16 fps", 16f)
 }
 
+enum class LightLeakEdge(val label: String) {
+    LEFT("Left"),
+    RIGHT("Right"),
+    TOP_BOTTOM("Gate"),
+    RANDOM("Random")
+}
+
+enum class LightLeakTone(val label: String) {
+    AMBER_BURN("Amber"),
+    SUN_FLARE("Solar"),
+    MAGENTA_BLEED("Magenta")
+}
+
 enum class HslBand(val label: String, val centerHueDeg: Float) {
     RED("Red", 0f),
     ORANGE("Orange", 30f),
@@ -137,7 +150,12 @@ data class CinemaLookParams(
     val aspectGate: AspectGate = AspectGate.FULL_16_9,
     val reelCadence: ReelCadence = ReelCadence.NATIVE,
     val frameOffsetJitter: Float = 0f,    // 0..1 — Per-frame X/Y + micro-tilt snap
-    val frameLineSlip: Float = 0f         // 0..1 — Vertical pull-down slip & dark frame-line peek
+    val frameLineSlip: Float = 0f,        // 0..1 — Vertical pull-down slip & dark frame-line peek
+    val lightLeakIntensity: Float = 0f,   // 0..1 — Master Super 8mm light leak amount
+    val lightLeakFrequency: Float = 0.35f,// 0..1 — How often leaks pulse in
+    val lightLeakSpeed: Float = 0.4f,     // 0..1 — Drift and flash tempo
+    val lightLeakEdge: LightLeakEdge = LightLeakEdge.LEFT,
+    val lightLeakTone: LightLeakTone = LightLeakTone.AMBER_BURN
 ) {
     /** True when the 1/4-res Gaussian ping-pong blur pass can be completely skipped. */
     val needsBlurPass: Boolean
