@@ -1,0 +1,425 @@
+package com.reellits.app.camera
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Range
+import android.util.Size
+import android.view.Surface
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * Dedicated Camera2 HAL controller for clean TEMPLATE_RECORD video streaming.
+ * All CameraDevice, CameraCaptureSession, and CaptureRequest operations run
+ * strictly on a dedicated HandlerThread.
+ */
+class CinemaCameraController(
+    context: Context,
+    private val listener: Listener
+) {
+    interface Listener {
+        fun onLensesReady(lenses: List<PhysicalLens>, activeIndex: Int)
+        fun onTelemetry(iso: Int, shutterNs: Long, actualFps: Int)
+        fun onError(message: String)
+    }
+
+    data class PhysicalLens(
+        val logicalCameraId: String,
+        val physicalCameraId: String?,
+        val label: String,         // "0.6x", "1x", "3x", "5x"
+        val focalLengthMm: Float,
+        val zoomRatio: Float,
+        val supportedFps: List<Int>,
+        val supports4k: Boolean
+    )
+
+    data class Config(
+        val targetFps: Int = 24,
+        val use4k: Boolean = false,
+        val shutter180Lock: Boolean = true,
+        val manualIso: Int? = null,
+        val manualShutterNs: Long? = null,
+        val evCompSteps: Int = 0
+    )
+
+    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private var thread: HandlerThread? = null
+    private var handler: Handler? = null
+
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var previewSurface: Surface? = null
+    private var surfaceTexture: SurfaceTexture? = null
+
+    private var lenses: List<PhysicalLens> = emptyList()
+    private var activeLensIndex: Int = 0
+    private var config = Config()
+    private var lastReportedIso: Int = 100
+    private var lastReportedShutterNs: Long = 1_000_000_000L / 48L
+
+    private var logicalCameraId: String = "0"
+    private var evStepSize: Float = 1f / 3f
+    private var isoRange: Range<Int> = Range(50, 3200)
+    private var exposureRange: Range<Long> = Range(100_000L, 1_000_000_000L / 10L)
+    private var sensorOrientation: Int = 90
+
+    fun start(texture: SurfaceTexture, initialConfig: Config = config) {
+        stop()
+        config = initialConfig
+        surfaceTexture = texture
+        val t = HandlerThread("reelLits-camera").also { it.start() }
+        thread = t
+        val h = Handler(t.looper)
+        handler = h
+
+        h.post {
+            enumerateLenses()
+            if (lenses.isEmpty()) {
+                listener.onError("No back camera found")
+                return@post
+            }
+            listener.onLensesReady(lenses, activeLensIndex)
+            openCameraInternal(lenses[activeLensIndex].logicalCameraId)
+        }
+    }
+
+    fun stop() {
+        val h = handler
+        val t = thread
+        if (h != null && t != null) {
+            h.post {
+                closeSessionAndDevice()
+            }
+            t.quitSafely()
+            runCatching { t.join(1000) }
+        }
+        handler = null
+        thread = null
+    }
+
+    fun selectLens(index: Int) {
+        handler?.post {
+            if (index !in lenses.indices) return@post
+            activeLensIndex = index
+            val lens = lenses[index]
+            // Validate FPS against the newly selected lens
+            if (config.targetFps !in lens.supportedFps) {
+                val fallback = lens.supportedFps.minByOrNull { abs(it - config.targetFps) } ?: 30
+                config = config.copy(targetFps = fallback)
+            }
+            if (lens.logicalCameraId != logicalCameraId) {
+                openCameraInternal(lens.logicalCameraId)
+            } else {
+                updateRepeatingRequest()
+            }
+        }
+    }
+
+    fun updateConfig(transform: (Config) -> Config) {
+        handler?.post {
+            val prev = config
+            var next = transform(prev)
+            val lens = lenses.getOrNull(activeLensIndex)
+            if (lens != null && next.targetFps !in lens.supportedFps) {
+                val fallback = lens.supportedFps.minByOrNull { abs(it - next.targetFps) } ?: 30
+                next = next.copy(targetFps = fallback)
+            }
+            config = next
+            if (prev.use4k != next.use4k) {
+                recreateSession()
+            } else {
+                updateRepeatingRequest()
+            }
+        }
+    }
+
+    fun triggerFocusAndMeter(normX: Float, normY: Float) {
+        handler?.post {
+            val session = captureSession ?: return@post
+            val device = cameraDevice ?: return@post
+            val chars = runCatching { cameraManager.getCameraCharacteristics(device.id) }.getOrNull() ?: return@post
+            val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
+
+            val cx = (normX.coerceIn(0f, 1f) * activeArray.width()).roundToInt()
+            val cy = (normY.coerceIn(0f, 1f) * activeArray.height()).roundToInt()
+            val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).roundToInt()
+            val rect = MeteringRectangle(
+                (cx - half).coerceIn(0, activeArray.width() - 1),
+                (cy - half).coerceIn(0, activeArray.height() - 1),
+                (half * 2).coerceAtMost(activeArray.width()),
+                (half * 2).coerceAtMost(activeArray.height()),
+                MeteringRectangle.METERING_WEIGHT_MAX - 1
+            )
+
+            runCatching {
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                    applyBaseSettings(this)
+                    set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+                    set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
+                    set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                }
+                session.capture(req.build(), captureCallback, handler)
+                updateRepeatingRequest()
+            }
+        }
+    }
+
+    fun activeSize(): Size = if (config.use4k) Size(3840, 2160) else Size(1920, 1080)
+    fun currentConfig(): Config = config
+    fun sensorOrientationDeg(): Int = sensorOrientation
+
+    private fun enumerateLenses() {
+        val backId = cameraManager.cameraIdList.firstOrNull { id ->
+            val c = cameraManager.getCameraCharacteristics(id)
+            c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+        } ?: return
+
+        logicalCameraId = backId
+        val chars = cameraManager.getCameraCharacteristics(backId)
+        sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.let {
+            evStepSize = it.toFloat()
+        }
+        chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { isoRange = it }
+        chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { exposureRange = it }
+
+        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+        val logicalFps = supportedTargetFps(fpsRanges)
+        val zoomRange = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+        val supports4k = supportsVideoSize(chars, Size(3840, 2160))
+
+        val physicalIds = chars.physicalCameraIds
+        if (physicalIds.isEmpty()) {
+            // Non-multi-camera / non-RAW fallback using runtime CONTROL_ZOOM_RATIO
+            val baseFocal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 5.0f
+            val minZ = zoomRange?.lower ?: 1.0f
+            val maxZ = zoomRange?.upper ?: 1.0f
+            val candidates = listOf(
+                0.6f to "0.6x",
+                1.0f to "1x",
+                3.0f to "3x",
+                5.0f to "5x"
+            ).filter { (z, _) -> z in minZ..maxZ || z == 1.0f }
+
+            lenses = candidates.map { (z, lbl) ->
+                PhysicalLens(
+                    logicalCameraId = backId,
+                    physicalCameraId = null,
+                    label = lbl,
+                    focalLengthMm = baseFocal * z,
+                    zoomRatio = z,
+                    supportedFps = logicalFps,
+                    supports4k = supports4k
+                )
+            }
+            activeLensIndex = lenses.indexOfFirst { it.label == "1x" }.coerceAtLeast(0)
+            return
+        }
+
+        data class RawLens(val id: String, val focal: Float, val fps: List<Int>, val has4k: Boolean)
+        val raw = physicalIds.mapNotNull { pid ->
+            val pc = runCatching { cameraManager.getCameraCharacteristics(pid) }.getOrNull() ?: return@mapNotNull null
+            val focal = pc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return@mapNotNull null
+            val pf = supportedTargetFps(
+                pc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty().ifEmpty { fpsRanges }
+            )
+            RawLens(pid, focal, pf, supportsVideoSize(pc, Size(3840, 2160)) || supports4k)
+        }.sortedBy { it.focal }
+
+        if (raw.isEmpty()) {
+            lenses = listOf(PhysicalLens(backId, null, "1x", 5f, 1f, logicalFps, supports4k))
+            activeLensIndex = 0
+            return
+        }
+
+        // Map sorted physical focal lengths to 0.6x / 1x / 3x / 5x labels
+        val mainIdx = if (raw.size >= 2) 1 else 0
+        val mainFocal = raw[mainIdx].focal.coerceAtLeast(0.1f)
+        lenses = raw.mapIndexed { idx, rl ->
+            val ratio = (rl.focal / mainFocal).coerceIn(zoomRange?.lower ?: 0.5f, zoomRange?.upper ?: 10f)
+            val label = when {
+                raw.size == 1 -> "1x"
+                idx == 0 && ratio < 0.85f -> "0.6x"
+                idx == mainIdx -> "1x"
+                ratio in 2.2f..3.8f -> "3x"
+                ratio >= 4.0f -> "5x"
+                else -> String.format("%.1fx", ratio)
+            }
+            PhysicalLens(
+                logicalCameraId = backId,
+                physicalCameraId = rl.id,
+                label = label,
+                focalLengthMm = rl.focal,
+                zoomRatio = ratio,
+                supportedFps = rl.fps,
+                supports4k = rl.has4k
+            )
+        }
+        activeLensIndex = mainIdx.coerceIn(lenses.indices)
+    }
+
+    private fun supportedTargetFps(ranges: Array<out Range<Int>>): List<Int> {
+        val targets = listOf(24, 30, 60)
+        val matched = targets.filter { fps ->
+            ranges.any { r -> r.lower <= fps && r.upper >= fps }
+        }
+        return matched.ifEmpty { listOf(30) }
+    }
+
+    private fun supportsVideoSize(chars: CameraCharacteristics, target: Size): Boolean {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return false
+        return map.getOutputSizes(SurfaceTexture::class.java)?.any {
+            it.width == target.width && it.height == target.height
+        } == true
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openCameraInternal(cameraId: String) {
+        closeSessionAndDevice()
+        logicalCameraId = cameraId
+        runCatching {
+            cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    cameraDevice = device
+                    recreateSession()
+                }
+
+                override fun onDisconnected(device: CameraDevice) {
+                    device.close()
+                    if (cameraDevice === device) cameraDevice = null
+                }
+
+                override fun onError(device: CameraDevice, error: Int) {
+                    device.close()
+                    if (cameraDevice === device) cameraDevice = null
+                    listener.onError("Camera2 error: $error")
+                }
+            }, handler)
+        }.onFailure {
+            listener.onError("Failed to open camera: ${it.message}")
+        }
+    }
+
+    private fun recreateSession() {
+        val device = cameraDevice ?: return
+        val texture = surfaceTexture ?: return
+        val h = handler ?: return
+
+        captureSession?.close()
+        captureSession = null
+        previewSurface?.release()
+
+        val size = activeSize()
+        texture.setDefaultBufferSize(size.width, size.height)
+        val surface = Surface(texture)
+        previewSurface = surface
+
+        val outputConfig = OutputConfiguration(surface)
+        val sessionConfig = SessionConfiguration(
+            SessionConfiguration.SESSION_REGULAR,
+            listOf(outputConfig),
+            { command -> h.post(command) },
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    captureSession = session
+                    updateRepeatingRequest()
+                }
+
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    listener.onError("CaptureSession configuration failed")
+                }
+            }
+        )
+        runCatching { device.createCaptureSession(sessionConfig) }
+            .onFailure { listener.onError("Session error: ${it.message}") }
+    }
+
+    private fun updateRepeatingRequest() {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        runCatching {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+            applyBaseSettings(builder)
+            session.setRepeatingRequest(builder.build(), captureCallback, handler)
+        }.onFailure {
+            listener.onError("Repeating request failed: ${it.message}")
+        }
+    }
+
+    private fun applyBaseSettings(builder: CaptureRequest.Builder) {
+        val surface = previewSurface ?: return
+        builder.addTarget(surface)
+
+        // Clean HAL stream: disable synthetic sharpening & NR
+        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+
+        val lens = lenses.getOrNull(activeLensIndex)
+        if (lens != null) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, lens.zoomRatio)
+        }
+
+        val fps = config.targetFps.coerceIn(24, 60)
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
+
+        val frameDurationNs = 1_000_000_000L / fps
+        val lockShutterNs = 1_000_000_000L / (2L * fps)
+
+        if (config.shutter180Lock || config.manualIso != null || config.manualShutterNs != null) {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            val expNs = (config.manualShutterNs ?: lockShutterNs)
+                .coerceIn(exposureRange.lower, exposureRange.upper)
+            val iso = (config.manualIso ?: lastReportedIso)
+                .coerceIn(isoRange.lower, isoRange.upper)
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
+            builder.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs)
+            builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, config.evCompSteps)
+        }
+    }
+
+    private fun closeSessionAndDevice() {
+        runCatching { captureSession?.close() }
+        captureSession = null
+        runCatching { cameraDevice?.close() }
+        cameraDevice = null
+        previewSurface?.release()
+        previewSurface = null
+    }
+
+    private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
+        private var lastEmitMs = 0L
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: lastReportedIso
+            val shutter = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: lastReportedShutterNs
+            lastReportedIso = iso
+            lastReportedShutterNs = shutter
+            if (now - lastEmitMs >= 120L) {
+                lastEmitMs = now
+                listener.onTelemetry(iso, shutter, config.targetFps)
+            }
+        }
+    }
+}

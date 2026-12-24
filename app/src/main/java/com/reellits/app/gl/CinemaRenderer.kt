@@ -1,0 +1,1080 @@
+package com.reellits.app.gl
+
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES30
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.view.Surface
+import com.reellits.app.core.CinemaLookParams
+import com.reellits.app.core.CubeLut
+import com.reellits.app.core.CurveChannel
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Dual-surface shared-context EGL14 + OpenGL ES 3.0 renderer.
+ *
+ * Single-Pass Compute, Dual-Surface Draw:
+ * 1. Runs Passes 1-3 (1/4-res separable 9-tap Gaussian ping-pong blur fboA <-> fboB) once per frame
+ *    (skipped completely when halation, bloom, and clarity are neutral).
+ * 2. Draws Pass 4 to the Viewfinder EGLSurface with uShowZebra and uBeforeAfter enabled as toggled.
+ * 3. When recording is active, switches eglMakeCurrent to the MediaCodec input EGLSurface,
+ *    draws Pass 4 with viewfinder overlays forced to 0.0, stamps eglPresentationTimeANDROID
+ *    with surfaceTexture.timestamp, swaps buffers, and restores eglMakeCurrent to viewfinder.
+ *
+ * Zero object allocations occur on the per-frame render path.
+ */
+class CinemaRenderer(
+    private val onSurfaceTextureReady: (SurfaceTexture) -> Unit,
+    private val onHistogramSample: ((luma: IntArray, r: IntArray, g: IntArray, b: IntArray) -> Unit)? = null
+) {
+    private var glThread: HandlerThread? = null
+    private var glHandler: Handler? = null
+
+    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglConfig: EGLConfig? = null
+    private var viewfinderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+    private var viewfinderWidth = 1080
+    private var viewfinderHeight = 1920
+    private var encoderWidth = 1920
+    private var encoderHeight = 1080
+
+    private var oesTextureId = 0
+    private var lutTextureId = 0
+    private var curveTextureId = 0
+    private var surfaceTexture: SurfaceTexture? = null
+
+    // 1/4-res ping-pong blur FBOs (fboA <-> fboB)
+    private var blurFboA = 0
+    private var blurTexA = 0
+    private var blurFboB = 0
+    private var blurTexB = 0
+    private var blurWidth = 0
+    private var blurHeight = 0
+
+    // Geometry VAO/VBO
+    private var vao = 0
+    private var vbo = 0
+
+    // Shader programs
+    private var blurProgram = 0
+    private var compositeProgram = 0
+
+    // Cached uniform locations (zero-alloc render path)
+    private var uBlurTex = -1
+    private var uBlurOesTex = -1
+    private var uBlurTexel = -1
+    private var uBlurDir = -1
+    private var uBlurIsOes = -1
+    private var uBlurThreshold = -1
+
+    private var uOesTex = -1
+    private var uBlurInputTex = -1
+    private var uLutTex = -1
+    private var uCurveTex = -1
+    private var uStMatrix = -1
+    private var uTime = -1
+    private var uTexelSize = -1
+    private var uSurfaceAspect = -1
+    private var uAspectGate = -1
+
+    private var uIntensity = -1
+    private var uExposureEv = -1
+    private var uWarmth = -1
+    private var uTint = -1
+    private var uBrightness = -1
+    private var uContrast = -1
+    private var uWhites = -1
+    private var uBlacks = -1
+    private var uShadows = -1
+    private var uHighlights = -1
+    private var uDehaze = -1
+    private var uClarity = -1
+    private var uChromaAb = -1
+    private var uSharpen = -1
+    private var uVibrance = -1
+    private var uSaturation = -1
+    private var uHslHue = -1
+    private var uHslSat = -1
+    private var uHslLum = -1
+    private var uShadowHue = -1
+    private var uShadowSat = -1
+    private var uMidtoneHue = -1
+    private var uMidtoneSat = -1
+    private var uHighlightHue = -1
+    private var uHighlightSat = -1
+    private var uGlobalHue = -1
+    private var uGlobalSat = -1
+    private var uSplitBlending = -1
+    private var uSplitBalance = -1
+    private var uCalib = -1
+    private var uHalation = -1
+    private var uBloom = -1
+    private var uGrain = -1
+    private var uGrainSize = -1
+    private var uFade = -1
+    private var uVignette = -1
+    private var uGateWeave = -1
+    private var uImperfectionShake = -1
+    private var uRollingShake = -1
+    private var uFlicker = -1
+    private var uShowZebra = -1
+    private var uBeforeAfter = -1
+
+    // Pre-allocated scratch buffers (never allocated in onDrawFrame)
+    private val stMatrix = FloatArray(16)
+    private val curveFloats = FloatArray(256 * 4)
+    private val curveBytes = ByteBuffer.allocateDirect(256 * 4).order(ByteOrder.nativeOrder())
+    private val hslHueArr = FloatArray(8)
+    private val hslSatArr = FloatArray(8)
+    private val hslLumArr = FloatArray(8)
+    private val calibArr = FloatArray(6)
+
+    // Pre-allocated histogram readback buffers
+    private val histW = 64
+    private val histH = 36
+    private val histReadBuf = ByteBuffer.allocateDirect(histW * histH * 4).order(ByteOrder.nativeOrder())
+    private val histLuma = IntArray(256)
+    private val histR = IntArray(256)
+    private val histG = IntArray(256)
+    private val histB = IntArray(256)
+    private var lastHistMs = 0L
+
+    private val paramsRef = AtomicReference(CinemaLookParams())
+    private val curveDirty = AtomicBoolean(true)
+    private val pendingLut = AtomicReference<CubeLut?>(null)
+    private val showZebraFlag = AtomicBoolean(false)
+    private val beforeAfterFlag = AtomicBoolean(false)
+    private val recordingActive = AtomicBoolean(false)
+    private val startTimeMs = SystemClock.elapsedRealtime()
+
+    private val frameAvailableRunnable = Runnable { renderFrame() }
+
+    fun attachViewfinder(surface: Surface, width: Int, height: Int) {
+        viewfinderWidth = width.coerceAtLeast(1)
+        viewfinderHeight = height.coerceAtLeast(1)
+        val t = HandlerThread("reelLits-gl").also { it.start() }
+        glThread = t
+        val h = Handler(t.looper)
+        glHandler = h
+        h.post {
+            initEgl(surface)
+            initGlResources()
+            val st = SurfaceTexture(oesTextureId).apply {
+                setOnFrameAvailableListener({
+                    // RENDERMODE_WHEN_DIRTY: only schedule render when a new frame arrives
+                    glHandler?.post(frameAvailableRunnable)
+                }, glHandler)
+            }
+            surfaceTexture = st
+            onSurfaceTextureReady(st)
+        }
+    }
+
+    fun updateViewfinderSize(width: Int, height: Int) {
+        viewfinderWidth = width.coerceAtLeast(1)
+        viewfinderHeight = height.coerceAtLeast(1)
+    }
+
+    fun detachViewfinder() {
+        val h = glHandler
+        val t = glThread
+        if (h != null && t != null) {
+            h.post { releaseAll() }
+            t.quitSafely()
+            runCatching { t.join(1000) }
+        }
+        glHandler = null
+        glThread = null
+    }
+
+    fun attachEncoderSurface(surface: Surface, width: Int, height: Int) {
+        encoderWidth = width.coerceAtLeast(1)
+        encoderHeight = height.coerceAtLeast(1)
+        glHandler?.post {
+            if (eglDisplay == EGL14.EGL_NO_DISPLAY) return@post
+            detachEncoderSurfaceInternal()
+            val cfg = eglConfig ?: return@post
+            val attrs = intArrayOf(EGL14.EGL_NONE)
+            encoderEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg, surface, attrs, 0)
+            recordingActive.set(encoderEglSurface != EGL14.EGL_NO_SURFACE)
+        }
+    }
+
+    fun detachEncoderSurface() {
+        recordingActive.set(false)
+        glHandler?.post { detachEncoderSurfaceInternal() }
+    }
+
+    fun setParams(params: CinemaLookParams) {
+        val prev = paramsRef.getAndSet(params)
+        if (prev.lumaCurve !== params.lumaCurve ||
+            prev.redCurve !== params.redCurve ||
+            prev.greenCurve !== params.greenCurve ||
+            prev.blueCurve !== params.blueCurve
+        ) {
+            curveDirty.set(true)
+        }
+    }
+
+    fun uploadLut(lut: CubeLut) {
+        pendingLut.set(lut)
+    }
+
+    fun setShowZebra(enabled: Boolean) {
+        showZebraFlag.set(enabled)
+    }
+
+    fun setBeforeAfter(bypass: Boolean) {
+        beforeAfterFlag.set(bypass)
+    }
+
+    private fun initEgl(surface: Surface) {
+        eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        val version = IntArray(2)
+        EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+
+        val attribList = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
+            EGL_RECORDABLE_ANDROID, 1,
+            EGL14.EGL_NONE
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
+        eglConfig = configs[0]
+
+        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
+        eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+
+        val surfAttribs = intArrayOf(EGL14.EGL_NONE)
+        viewfinderEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, surface, surfAttribs, 0)
+        EGL14.eglMakeCurrent(eglDisplay, viewfinderEglSurface, viewfinderEglSurface, eglContext)
+    }
+
+    private fun initGlResources() {
+        // Fullscreen quad VAO/VBO (pos.xy, uv.xy)
+        val quadData = floatArrayOf(
+            -1f, -1f, 0f, 0f,
+             1f, -1f, 1f, 0f,
+            -1f,  1f, 0f, 1f,
+             1f,  1f, 1f, 1f
+        )
+        val fb: FloatBuffer = ByteBuffer.allocateDirect(quadData.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(quadData)
+                position(0)
+            }
+        val vaos = IntArray(1)
+        val vbos = IntArray(1)
+        GLES30.glGenVertexArrays(1, vaos, 0)
+        GLES30.glGenBuffers(1, vbos, 0)
+        vao = vaos[0]
+        vbo = vbos[0]
+        GLES30.glBindVertexArray(vao)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, quadData.size * 4, fb, GLES30.GL_STATIC_DRAW)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, 8)
+        GLES30.glBindVertexArray(0)
+
+        // External OES camera texture
+        val tex = IntArray(3)
+        GLES30.glGenTextures(3, tex, 0)
+        oesTextureId = tex[0]
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        // 3D LUT texture (GL_RGB16F, trilinear interpolation)
+        lutTextureId = tex[1]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+
+        // 256x1 RGBA Tone Curve texture
+        curveTextureId = tex[2]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, curveTextureId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        // Upload neutral identity 3D LUT (17^3 fallback) until caller uploads stock
+        uploadIdentityLut()
+        uploadCurveTextureIfDirty(paramsRef.get())
+
+        // Compile shader programs & cache all uniform locations
+        blurProgram = createProgram(QUAD_VERTEX_SHADER, BLUR_FRAGMENT_SHADER)
+        uBlurTex = GLES30.glGetUniformLocation(blurProgram, "uTex")
+        uBlurOesTex = GLES30.glGetUniformLocation(blurProgram, "uOesFallback")
+        uBlurTexel = GLES30.glGetUniformLocation(blurProgram, "uTexel")
+        uBlurDir = GLES30.glGetUniformLocation(blurProgram, "uDir")
+        uBlurIsOes = GLES30.glGetUniformLocation(blurProgram, "uIsOes")
+        uBlurThreshold = GLES30.glGetUniformLocation(blurProgram, "uThreshold")
+
+        compositeProgram = createProgram(QUAD_VERTEX_SHADER, PASS4_FRAGMENT_SHADER)
+        uOesTex = GLES30.glGetUniformLocation(compositeProgram, "uOesTex")
+        uBlurInputTex = GLES30.glGetUniformLocation(compositeProgram, "uBlurTex")
+        uLutTex = GLES30.glGetUniformLocation(compositeProgram, "uLutTex")
+        uCurveTex = GLES30.glGetUniformLocation(compositeProgram, "uCurveTex")
+        uStMatrix = GLES30.glGetUniformLocation(compositeProgram, "uStMatrix")
+        uTime = GLES30.glGetUniformLocation(compositeProgram, "uTime")
+        uTexelSize = GLES30.glGetUniformLocation(compositeProgram, "uTexelSize")
+        uSurfaceAspect = GLES30.glGetUniformLocation(compositeProgram, "uSurfaceAspect")
+        uAspectGate = GLES30.glGetUniformLocation(compositeProgram, "uAspectGate")
+
+        uIntensity = GLES30.glGetUniformLocation(compositeProgram, "uIntensity")
+        uExposureEv = GLES30.glGetUniformLocation(compositeProgram, "uExposureEv")
+        uWarmth = GLES30.glGetUniformLocation(compositeProgram, "uWarmth")
+        uTint = GLES30.glGetUniformLocation(compositeProgram, "uTint")
+        uBrightness = GLES30.glGetUniformLocation(compositeProgram, "uBrightness")
+        uContrast = GLES30.glGetUniformLocation(compositeProgram, "uContrast")
+        uWhites = GLES30.glGetUniformLocation(compositeProgram, "uWhites")
+        uBlacks = GLES30.glGetUniformLocation(compositeProgram, "uBlacks")
+        uShadows = GLES30.glGetUniformLocation(compositeProgram, "uShadows")
+        uHighlights = GLES30.glGetUniformLocation(compositeProgram, "uHighlights")
+        uDehaze = GLES30.glGetUniformLocation(compositeProgram, "uDehaze")
+        uClarity = GLES30.glGetUniformLocation(compositeProgram, "uClarity")
+        uChromaAb = GLES30.glGetUniformLocation(compositeProgram, "uChromaAb")
+        uSharpen = GLES30.glGetUniformLocation(compositeProgram, "uSharpen")
+        uVibrance = GLES30.glGetUniformLocation(compositeProgram, "uVibrance")
+        uSaturation = GLES30.glGetUniformLocation(compositeProgram, "uSaturation")
+        uHslHue = GLES30.glGetUniformLocation(compositeProgram, "uHslHue")
+        uHslSat = GLES30.glGetUniformLocation(compositeProgram, "uHslSat")
+        uHslLum = GLES30.glGetUniformLocation(compositeProgram, "uHslLum")
+        uShadowHue = GLES30.glGetUniformLocation(compositeProgram, "uShadowHue")
+        uShadowSat = GLES30.glGetUniformLocation(compositeProgram, "uShadowSat")
+        uMidtoneHue = GLES30.glGetUniformLocation(compositeProgram, "uMidtoneHue")
+        uMidtoneSat = GLES30.glGetUniformLocation(compositeProgram, "uMidtoneSat")
+        uHighlightHue = GLES30.glGetUniformLocation(compositeProgram, "uHighlightHue")
+        uHighlightSat = GLES30.glGetUniformLocation(compositeProgram, "uHighlightSat")
+        uGlobalHue = GLES30.glGetUniformLocation(compositeProgram, "uGlobalHue")
+        uGlobalSat = GLES30.glGetUniformLocation(compositeProgram, "uGlobalSat")
+        uSplitBlending = GLES30.glGetUniformLocation(compositeProgram, "uSplitBlending")
+        uSplitBalance = GLES30.glGetUniformLocation(compositeProgram, "uSplitBalance")
+        uCalib = GLES30.glGetUniformLocation(compositeProgram, "uCalib")
+        uHalation = GLES30.glGetUniformLocation(compositeProgram, "uHalation")
+        uBloom = GLES30.glGetUniformLocation(compositeProgram, "uBloom")
+        uGrain = GLES30.glGetUniformLocation(compositeProgram, "uGrain")
+        uGrainSize = GLES30.glGetUniformLocation(compositeProgram, "uGrainSize")
+        uFade = GLES30.glGetUniformLocation(compositeProgram, "uFade")
+        uVignette = GLES30.glGetUniformLocation(compositeProgram, "uVignette")
+        uGateWeave = GLES30.glGetUniformLocation(compositeProgram, "uGateWeave")
+        uImperfectionShake = GLES30.glGetUniformLocation(compositeProgram, "uImperfectionShake")
+        uRollingShake = GLES30.glGetUniformLocation(compositeProgram, "uRollingShake")
+        uFlicker = GLES30.glGetUniformLocation(compositeProgram, "uFlicker")
+        uShowZebra = GLES30.glGetUniformLocation(compositeProgram, "uShowZebra")
+        uBeforeAfter = GLES30.glGetUniformLocation(compositeProgram, "uBeforeAfter")
+    }
+
+    private fun renderFrame() {
+        val st = surfaceTexture ?: return
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY || viewfinderEglSurface == EGL14.EGL_NO_SURFACE) return
+
+        st.updateTexImage()
+        st.getTransformMatrix(stMatrix)
+        val frameTs = st.timestamp
+        val timeSec = (SystemClock.elapsedRealtime() - startTimeMs) * 0.001f
+
+        val params = paramsRef.get()
+        pendingLut.getAndSet(null)?.let { uploadLutTexture(it) }
+        uploadCurveTextureIfDirty(params)
+
+        // Passes 1-3: 1/4-res ping-pong Gaussian blur (ONCE per frame; skip if neutral)
+        if (params.needsBlurPass) {
+            ensureBlurFbos(viewfinderWidth / 4, viewfinderHeight / 4)
+            runBlurPasses(params)
+        }
+
+        // Pass 4a: Viewfinder EGLSurface (zebras + before/after allowed)
+        EGL14.eglMakeCurrent(eglDisplay, viewfinderEglSurface, viewfinderEglSurface, eglContext)
+        drawPass4(
+            width = viewfinderWidth,
+            height = viewfinderHeight,
+            params = params,
+            timeSec = timeSec,
+            showZebra = if (showZebraFlag.get()) 1f else 0f,
+            beforeAfter = if (beforeAfterFlag.get()) 1f else 0f
+        )
+
+        // Throttled histogram sampling (~10 fps)
+        val nowMs = SystemClock.elapsedRealtime()
+        if (onHistogramSample != null && nowMs - lastHistMs >= 95L) {
+            lastHistMs = nowMs
+            sampleHistogram()
+        }
+
+        EGL14.eglSwapBuffers(eglDisplay, viewfinderEglSurface)
+
+        // Pass 4b: MediaCodec Input EGLSurface (overlays ALWAYS forced to 0.0)
+        if (recordingActive.get() && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+            EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
+            drawPass4(
+                width = encoderWidth,
+                height = encoderHeight,
+                params = params,
+                timeSec = timeSec,
+                showZebra = 0f,
+                beforeAfter = 0f
+            )
+            EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, frameTs)
+            EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
+            EGL14.eglMakeCurrent(eglDisplay, viewfinderEglSurface, viewfinderEglSurface, eglContext)
+        }
+    }
+
+    private fun runBlurPasses(params: CinemaLookParams) {
+        GLES30.glUseProgram(blurProgram)
+        GLES30.glBindVertexArray(vao)
+        GLES30.glViewport(0, 0, blurWidth, blurHeight)
+
+        // Pass 1: Extract bright highlights & blur horizontally into fboA
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blurFboA)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        GLES30.glUniform1i(uBlurOesTex, 0)
+        GLES30.glUniform1i(uBlurTex, 1)
+        GLES30.glUniform2f(uBlurTexel, 1f / blurWidth, 1f / blurHeight)
+        GLES30.glUniform2f(uBlurDir, 1f, 0f)
+        GLES30.glUniform1i(uBlurIsOes, 1)
+        GLES30.glUniform1f(uBlurThreshold, if (params.clarity != 0f) 0.0f else 0.55f)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+        // Pass 2: Vertical blur fboA -> fboB
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blurFboB)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexA)
+        GLES30.glUniform2f(uBlurDir, 0f, 1f)
+        GLES30.glUniform1i(uBlurIsOes, 0)
+        GLES30.glUniform1f(uBlurThreshold, 0.0f)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+        // Pass 3: Second horizontal pass fboB -> fboA (wider filmic glow)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blurFboA)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexB)
+        GLES30.glUniform2f(uBlurDir, 1.5f, 0f)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glBindVertexArray(0)
+    }
+
+    private fun drawPass4(
+        width: Int,
+        height: Int,
+        params: CinemaLookParams,
+        timeSec: Float,
+        showZebra: Float,
+        beforeAfter: Float
+    ) {
+        GLES30.glViewport(0, 0, width, height)
+        GLES30.glUseProgram(compositeProgram)
+        GLES30.glBindVertexArray(vao)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        GLES30.glUniform1i(uOesTex, 0)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexA)
+        GLES30.glUniform1i(uBlurInputTex, 1)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId)
+        GLES30.glUniform1i(uLutTex, 2)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, curveTextureId)
+        GLES30.glUniform1i(uCurveTex, 3)
+
+        GLES30.glUniformMatrix4fv(uStMatrix, 1, false, stMatrix, 0)
+        GLES30.glUniform1f(uTime, timeSec)
+        GLES30.glUniform2f(uTexelSize, 1f / width, 1f / height)
+        GLES30.glUniform1f(uSurfaceAspect, width.toFloat() / height.toFloat())
+        GLES30.glUniform1f(uAspectGate, params.aspectGate.ratio)
+
+        GLES30.glUniform1f(uIntensity, params.intensity)
+        GLES30.glUniform1f(uExposureEv, params.exposureEv)
+        GLES30.glUniform1f(uWarmth, params.warmth)
+        GLES30.glUniform1f(uTint, params.tint)
+        GLES30.glUniform1f(uBrightness, params.brightness)
+        GLES30.glUniform1f(uContrast, params.contrast)
+        GLES30.glUniform1f(uWhites, params.whites)
+        GLES30.glUniform1f(uBlacks, params.blacks)
+        GLES30.glUniform1f(uShadows, params.shadows)
+        GLES30.glUniform1f(uHighlights, params.highlights)
+        GLES30.glUniform1f(uDehaze, params.dehaze)
+        GLES30.glUniform1f(uClarity, params.clarity)
+        GLES30.glUniform1f(uChromaAb, params.chromaAberration)
+        GLES30.glUniform1f(uSharpen, params.sharpen)
+        GLES30.glUniform1f(uVibrance, params.vibrance)
+        GLES30.glUniform1f(uSaturation, params.saturation)
+
+        val bands = params.hslBands
+        for (i in 0 until 8) {
+            if (i < bands.size) {
+                hslHueArr[i] = bands[i].hue
+                hslSatArr[i] = bands[i].saturation
+                hslLumArr[i] = bands[i].luminance
+            } else {
+                hslHueArr[i] = 0f; hslSatArr[i] = 0f; hslLumArr[i] = 0f
+            }
+        }
+        GLES30.glUniform1fv(uHslHue, 8, hslHueArr, 0)
+        GLES30.glUniform1fv(uHslSat, 8, hslSatArr, 0)
+        GLES30.glUniform1fv(uHslLum, 8, hslLumArr, 0)
+
+        GLES30.glUniform1f(uShadowHue, params.shadowHue / 360f)
+        GLES30.glUniform1f(uShadowSat, params.shadowSat)
+        GLES30.glUniform1f(uMidtoneHue, params.midtoneHue / 360f)
+        GLES30.glUniform1f(uMidtoneSat, params.midtoneSat)
+        GLES30.glUniform1f(uHighlightHue, params.highlightHue / 360f)
+        GLES30.glUniform1f(uHighlightSat, params.highlightSat)
+        GLES30.glUniform1f(uGlobalHue, params.globalHue / 360f)
+        GLES30.glUniform1f(uGlobalSat, params.globalSat)
+        GLES30.glUniform1f(uSplitBlending, params.splitBlending)
+        GLES30.glUniform1f(uSplitBalance, params.splitBalance)
+
+        calibArr[0] = params.calibRedHue; calibArr[1] = params.calibRedSat
+        calibArr[2] = params.calibGreenHue; calibArr[3] = params.calibGreenSat
+        calibArr[4] = params.calibBlueHue; calibArr[5] = params.calibBlueSat
+        GLES30.glUniform1fv(uCalib, 6, calibArr, 0)
+
+        GLES30.glUniform1f(uHalation, params.halation)
+        GLES30.glUniform1f(uBloom, params.bloom)
+        GLES30.glUniform1f(uGrain, params.grain)
+        GLES30.glUniform1f(uGrainSize, params.grainSize)
+        GLES30.glUniform1f(uFade, params.fade)
+        GLES30.glUniform1f(uVignette, params.vignette)
+
+        GLES30.glUniform1f(uGateWeave, params.gateWeave)
+        GLES30.glUniform1f(uImperfectionShake, params.imperfectionShake)
+        GLES30.glUniform1f(uRollingShake, params.rollingShake)
+        GLES30.glUniform1f(uFlicker, params.flicker)
+
+        GLES30.glUniform1f(uShowZebra, showZebra)
+        GLES30.glUniform1f(uBeforeAfter, beforeAfter)
+
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glBindVertexArray(0)
+    }
+
+    private fun sampleHistogram() {
+        histReadBuf.position(0)
+        val ox = ((viewfinderWidth - histW) / 2).coerceAtLeast(0)
+        val oy = ((viewfinderHeight - histH) / 2).coerceAtLeast(0)
+        GLES30.glReadPixels(ox, oy, histW, histH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, histReadBuf)
+        histLuma.fill(0); histR.fill(0); histG.fill(0); histB.fill(0)
+        var i = 0
+        val count = histW * histH
+        while (i < count) {
+            val base = i * 4
+            val r = histReadBuf.get(base).toInt() and 0xFF
+            val g = histReadBuf.get(base + 1).toInt() and 0xFF
+            val b = histReadBuf.get(base + 2).toInt() and 0xFF
+            val y = ((r * 54 + g * 183 + b * 19) shr 8).coerceIn(0, 255)
+            histR[r]++
+            histG[g]++
+            histB[b]++
+            histLuma[y]++
+            i++
+        }
+        onHistogramSample?.invoke(histLuma, histR, histG, histB)
+    }
+
+    private fun ensureBlurFbos(w: Int, h: Int) {
+        val nw = w.coerceAtLeast(64)
+        val nh = h.coerceAtLeast(64)
+        if (blurFboA != 0 && nw == blurWidth && nh == blurHeight) return
+        deleteBlurFbos()
+        blurWidth = nw
+        blurHeight = nh
+
+        val fbos = IntArray(2)
+        val texs = IntArray(2)
+        GLES30.glGenFramebuffers(2, fbos, 0)
+        GLES30.glGenTextures(2, texs, 0)
+        blurFboA = fbos[0]; blurTexA = texs[0]
+        blurFboB = fbos[1]; blurTexB = texs[1]
+
+        for (idx in 0..1) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texs[idx])
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, nw, nh, 0,
+                GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null
+            )
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbos[idx])
+            GLES30.glFramebufferTexture2D(
+                GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, texs[idx], 0
+            )
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+    }
+
+    private fun deleteBlurFbos() {
+        if (blurFboA != 0) {
+            GLES30.glDeleteFramebuffers(2, intArrayOf(blurFboA, blurFboB), 0)
+            GLES30.glDeleteTextures(2, intArrayOf(blurTexA, blurTexB), 0)
+            blurFboA = 0; blurFboB = 0; blurTexA = 0; blurTexB = 0
+        }
+    }
+
+    private fun uploadIdentityLut() {
+        val n = 17
+        val data = FloatArray(n * n * n * 3)
+        var idx = 0
+        val inv = 1f / (n - 1f)
+        for (bi in 0 until n) for (gi in 0 until n) for (ri in 0 until n) {
+            data[idx++] = ri * inv
+            data[idx++] = gi * inv
+            data[idx++] = bi * inv
+        }
+        uploadLutTexture(CubeLut("identity", "Identity", n, data, isBuiltIn = true))
+    }
+
+    private fun uploadLutTexture(lut: CubeLut) {
+        val buf = ByteBuffer.allocateDirect(lut.data.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(lut.data)
+                position(0)
+            }
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId)
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB16F,
+            lut.size, lut.size, lut.size, 0,
+            GLES30.GL_RGB, GLES30.GL_FLOAT, buf
+        )
+    }
+
+    private fun uploadCurveTextureIfDirty(params: CinemaLookParams) {
+        if (!curveDirty.compareAndSet(true, false)) return
+        params.sampleCurveLut256(CurveChannel.LUMA, curveFloats, offset = 0, stride = 4)
+        params.sampleCurveLut256(CurveChannel.RED, curveFloats, offset = 1, stride = 4)
+        params.sampleCurveLut256(CurveChannel.GREEN, curveFloats, offset = 2, stride = 4)
+        params.sampleCurveLut256(CurveChannel.BLUE, curveFloats, offset = 3, stride = 4)
+        curveBytes.position(0)
+        for (i in curveFloats.indices) {
+            curveBytes.put((curveFloats[i].coerceIn(0f, 1f) * 255f).toInt().toByte())
+        }
+        curveBytes.position(0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, curveTextureId)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, 256, 1, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, curveBytes
+        )
+    }
+
+    private fun detachEncoderSurfaceInternal() {
+        if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+            EGL14.eglDestroySurface(eglDisplay, encoderEglSurface)
+            encoderEglSurface = EGL14.EGL_NO_SURFACE
+        }
+        if (viewfinderEglSurface != EGL14.EGL_NO_SURFACE) {
+            EGL14.eglMakeCurrent(eglDisplay, viewfinderEglSurface, viewfinderEglSurface, eglContext)
+        }
+    }
+
+    private fun releaseAll() {
+        detachEncoderSurfaceInternal()
+        deleteBlurFbos()
+        surfaceTexture?.release()
+        surfaceTexture = null
+        if (oesTextureId != 0) GLES30.glDeleteTextures(3, intArrayOf(oesTextureId, lutTextureId, curveTextureId), 0)
+        if (blurProgram != 0) GLES30.glDeleteProgram(blurProgram)
+        if (compositeProgram != 0) GLES30.glDeleteProgram(compositeProgram)
+        if (vao != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
+        if (vbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(vbo), 0)
+        if (viewfinderEglSurface != EGL14.EGL_NO_SURFACE) {
+            EGL14.eglDestroySurface(eglDisplay, viewfinderEglSurface)
+            viewfinderEglSurface = EGL14.EGL_NO_SURFACE
+        }
+        if (eglContext != EGL14.EGL_NO_CONTEXT) {
+            EGL14.eglDestroyContext(eglDisplay, eglContext)
+            eglContext = EGL14.EGL_NO_CONTEXT
+        }
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglTerminate(eglDisplay)
+            eglDisplay = EGL14.EGL_NO_DISPLAY
+        }
+    }
+
+    private fun createProgram(vsSource: String, fsSource: String): Int {
+        val vs = compileShader(GLES30.GL_VERTEX_SHADER, vsSource)
+        val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fsSource)
+        return GLES30.glCreateProgram().also { prog ->
+            GLES30.glAttachShader(prog, vs)
+            GLES30.glAttachShader(prog, fs)
+            GLES30.glLinkProgram(prog)
+            GLES30.glDeleteShader(vs)
+            GLES30.glDeleteShader(fs)
+        }
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        return GLES30.glCreateShader(type).also { s ->
+            GLES30.glShaderSource(s, src)
+            GLES30.glCompileShader(s)
+        }
+    }
+
+    companion object {
+        private const val EGL_RECORDABLE_ANDROID = 0x3142
+
+        private const val QUAD_VERTEX_SHADER = """#version 300 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+out vec2 vUv;
+void main() {
+    vUv = aUv;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+
+        // Separable 9-tap Gaussian blur for 1/4-res ping-pong FBOs (Passes 1-3)
+        private const val BLUR_FRAGMENT_SHADER = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform samplerExternalOES uOesFallback;
+uniform sampler2D uTex;
+uniform vec2 uTexel;
+uniform vec2 uDir;
+uniform int uIsOes;
+uniform float uThreshold;
+
+vec3 fetch(vec2 uv) {
+    vec2 c = clamp(uv, 0.0, 1.0);
+    vec3 col = (uIsOes == 1) ? texture(uOesFallback, c).rgb : texture(uTex, c).rgb;
+    if (uThreshold > 0.0) {
+        float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        float knee = smoothstep(uThreshold, uThreshold + 0.35, l);
+        col *= knee;
+    }
+    return col;
+}
+
+void main() {
+    vec2 stepUv = uDir * uTexel;
+    vec3 sum = fetch(vUv) * 0.227027;
+    sum += fetch(vUv + stepUv * 1.0) * 0.1945946;
+    sum += fetch(vUv - stepUv * 1.0) * 0.1945946;
+    sum += fetch(vUv + stepUv * 2.0) * 0.1216216;
+    sum += fetch(vUv - stepUv * 2.0) * 0.1216216;
+    sum += fetch(vUv + stepUv * 3.0) * 0.054054;
+    sum += fetch(vUv - stepUv * 3.0) * 0.054054;
+    sum += fetch(vUv + stepUv * 4.0) * 0.016216;
+    sum += fetch(vUv - stepUv * 4.0) * 0.016216;
+    fragColor = vec4(sum, 1.0);
+}
+"""
+
+        // Pass 4: Single-source motion + Pre-LUT + 3D LUT + Post-LUT + Finish + Flicker + Aspect Gate
+        private const val PASS4_FRAGMENT_SHADER = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+precision highp sampler3D;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform samplerExternalOES uOesTex;
+uniform sampler2D uBlurTex;
+uniform sampler3D uLutTex;
+uniform sampler2D uCurveTex;
+uniform mat4 uStMatrix;
+uniform float uTime;
+uniform vec2 uTexelSize;
+uniform float uSurfaceAspect;
+uniform float uAspectGate;
+
+uniform float uIntensity;
+uniform float uExposureEv;
+uniform float uWarmth;
+uniform float uTint;
+uniform float uBrightness;
+uniform float uContrast;
+uniform float uWhites;
+uniform float uBlacks;
+uniform float uShadows;
+uniform float uHighlights;
+uniform float uDehaze;
+uniform float uClarity;
+uniform float uChromaAb;
+uniform float uSharpen;
+uniform float uVibrance;
+uniform float uSaturation;
+uniform float uHslHue[8];
+uniform float uHslSat[8];
+uniform float uHslLum[8];
+uniform float uShadowHue;
+uniform float uShadowSat;
+uniform float uMidtoneHue;
+uniform float uMidtoneSat;
+uniform float uHighlightHue;
+uniform float uHighlightSat;
+uniform float uGlobalHue;
+uniform float uGlobalSat;
+uniform float uSplitBlending;
+uniform float uSplitBalance;
+uniform float uCalib[6];
+uniform float uHalation;
+uniform float uBloom;
+uniform float uGrain;
+uniform float uGrainSize;
+uniform float uFade;
+uniform float uVignette;
+
+uniform float uGateWeave;
+uniform float uImperfectionShake;
+uniform float uRollingShake;
+uniform float uFlicker;
+
+uniform float uShowZebra;
+uniform float uBeforeAfter;
+
+vec3 sampleCam(vec2 uv) {
+    vec2 t = (uStMatrix * vec4(clamp(uv, 0.0, 1.0), 0.0, 1.0)).xy;
+    return texture(uOesTex, clamp(t, 0.0, 1.0)).rgb;
+}
+
+vec3 rgbToHsv(vec3 c) {
+    vec4 K = vec4(0.0, -1.0/3.0, 2.0/3.0, -1.0);
+    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-10;
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+vec3 hsvToRgb(vec3 c) {
+    vec4 K = vec4(1.0, 2.0/3.0, 1.0/3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+    // 6. Aspect Gate Mask check (same in viewfinder & MP4)
+    if (uAspectGate > 0.0 && uBeforeAfter < 0.5) {
+        if (uSurfaceAspect < uAspectGate - 0.01) {
+            float bar = (1.0 - (uSurfaceAspect / uAspectGate)) * 0.5;
+            if (vUv.y < bar || vUv.y > 1.0 - bar) {
+                fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                return;
+            }
+        } else if (uSurfaceAspect > uAspectGate + 0.01) {
+            float bar = (1.0 - (uAspectGate / uSurfaceAspect)) * 0.5;
+            if (vUv.x < bar || vUv.x > 1.0 - bar) {
+                fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                return;
+            }
+        }
+    }
+
+    // Viewfinder-only Before/After bypass
+    if (uBeforeAfter > 0.5) {
+        fragColor = vec4(sampleCam(vUv), 1.0);
+        return;
+    }
+
+    // 1. UV Transform & Overscan (BEFORE all texture sampling)
+    float overscan = 1.0 + (uGateWeave + uImperfectionShake) * 0.012;
+    vec2 uv = (vUv - 0.5) / overscan + 0.5;
+
+    // Gate weave: low-frequency organic X/Y micro-drift <= 0.004 UV
+    vec2 weave = vec2(
+        sin(uTime * 1.13) * 0.6 + sin(uTime * 2.41) * 0.4,
+        cos(uTime * 0.97) * 0.6 + sin(uTime * 1.89) * 0.4
+    ) * (uGateWeave * 0.004);
+
+    // Imperfection handheld micro-shake
+    vec2 shake = vec2(
+        sin(uTime * 7.3) * 0.5 + sin(uTime * 13.7) * 0.5,
+        cos(uTime * 6.1) * 0.5 + sin(uTime * 11.9) * 0.5
+    ) * (uImperfectionShake * 0.0055);
+
+    // Rolling shutter wobble driven by vUv.y & uTime
+    float rollX = sin(vUv.y * 18.0 + uTime * 9.5) * uRollingShake * 0.006;
+    uv += weave + shake + vec2(rollX, 0.0);
+
+    // 2. Pre-LUT: Edge-only chromatic aberration
+    vec3 col;
+    if (uChromaAb > 0.001) {
+        vec2 off = (uv - 0.5) * (uChromaAb * 0.012);
+        col = vec3(
+            sampleCam(uv + off).r,
+            sampleCam(uv).g,
+            sampleCam(uv - off).b
+        );
+    } else {
+        col = sampleCam(uv);
+    }
+
+    // 5-tap unsharp mask sharpen
+    if (uSharpen > 0.001) {
+        vec3 n = sampleCam(uv + vec2(0.0, uTexelSize.y));
+        vec3 s = sampleCam(uv - vec2(0.0, uTexelSize.y));
+        vec3 e = sampleCam(uv + vec2(uTexelSize.x, 0.0));
+        vec3 w = sampleCam(uv - vec2(uTexelSize.x, 0.0));
+        vec3 lap = col * 4.0 - (n + s + e + w);
+        col = clamp(col + lap * (uSharpen * 0.45), 0.0, 1.0);
+    }
+
+    // Light & WB
+    col *= exp2(uExposureEv);
+    col.r *= (1.0 + uWarmth * 0.18 + uTint * 0.06);
+    col.g *= (1.0 - uTint * 0.10);
+    col.b *= (1.0 - uWarmth * 0.18 + uTint * 0.06);
+    col += uBrightness * 0.22;
+
+    float cFactor = 1.0 + uContrast * 0.55;
+    col = (col - 0.5) * cFactor + 0.5;
+
+    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float shadowW = pow(clamp(1.0 - luma, 0.0, 1.0), 2.0);
+    float highlightW = pow(clamp(luma, 0.0, 1.0), 2.0);
+    col += uShadows * shadowW * 0.35;
+    col += uHighlights * highlightW * 0.35;
+    col += uWhites * smoothstep(0.65, 1.0, luma) * 0.25;
+    col -= uBlacks * smoothstep(0.35, 0.0, luma) * 0.25;
+    col = (col - 0.35 * (1.0 - luma)) * (1.0 + uDehaze * 0.30) + 0.35 * (1.0 - luma);
+
+    // 1/4-res blur consumers: Clarity, Halation, Bloom
+    if (uHalation > 0.001 || uBloom > 0.001 || abs(uClarity) > 0.001) {
+        vec3 blurCol = texture(uBlurTex, clamp(uv, 0.0, 1.0)).rgb;
+        col += (col - blurCol) * (uClarity * 0.45);
+        col += blurCol * vec3(1.15, 0.42, 0.20) * (uHalation * 0.65);
+        col += blurCol * (uBloom * 0.55);
+    }
+
+    col = clamp(col, 0.0, 1.0);
+
+    // 256x1 RGBA Tone Curve (LUMA then R, G, B)
+    float lr = texture(uCurveTex, vec2(col.r, 0.5)).r;
+    float lg = texture(uCurveTex, vec2(col.g, 0.5)).r;
+    float lb = texture(uCurveTex, vec2(col.b, 0.5)).r;
+    col.r = texture(uCurveTex, vec2(lr, 0.5)).g;
+    col.g = texture(uCurveTex, vec2(lg, 0.5)).b;
+    col.b = texture(uCurveTex, vec2(lb, 0.5)).a;
+
+    // 3. 3D LUT (trilinear GL_RGB16F) blended by uIntensity
+    vec3 lutCol = texture(uLutTex, clamp(col, 0.0, 1.0)).rgb;
+    col = mix(col, lutCol, clamp(uIntensity, 0.0, 1.0));
+
+    // 4. Post-LUT: Skin-safe Vibrance & Global Saturation
+    float lum2 = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float maxC = max(col.r, max(col.g, col.b));
+    float minC = min(col.r, min(col.g, col.b));
+    float curSat = maxC - minC;
+    float vibMask = (1.0 - curSat) * (1.0 - smoothstep(0.05, 0.25, abs(col.r - col.g * 1.15)) * 0.4);
+    col = mix(vec3(lum2), col, 1.0 + uVibrance * vibMask * 0.8 + uSaturation * 0.85);
+
+    // 8-Band HSL Mixer
+    vec3 hsv = rgbToHsv(clamp(col, 0.0, 1.0));
+    const float centers[8] = float[8](0.0, 30.0/360.0, 60.0/360.0, 120.0/360.0, 180.0/360.0, 240.0/360.0, 275.0/360.0, 315.0/360.0);
+    float dH = 0.0; float dS = 0.0; float dL = 0.0;
+    for (int i = 0; i < 8; i++) {
+        float dist = abs(hsv.x - centers[i]);
+        dist = min(dist, 1.0 - dist);
+        float w = smoothstep(0.11, 0.0, dist);
+        dH += uHslHue[i] * w;
+        dS += uHslSat[i] * w;
+        dL += uHslLum[i] * w;
+    }
+    hsv.x = fract(hsv.x + dH * 0.08);
+    hsv.y = clamp(hsv.y * (1.0 + dS * 0.75), 0.0, 1.0);
+    hsv.z = clamp(hsv.z * (1.0 + dL * 0.45), 0.0, 1.0);
+    col = hsvToRgb(hsv);
+
+    // Calibration RGB shifts
+    col.g += col.r * uCalib[0] * 0.15;
+    col.r += col.b * uCalib[2] * 0.12;
+    col.b += col.g * uCalib[4] * 0.12;
+
+    // Split Toning / Color Grading (Shadows, Midtones, Highlights, Global)
+    float balL = clamp(dot(col, vec3(0.2126, 0.7152, 0.0722)) + uSplitBalance * 0.35, 0.0, 1.0);
+    float spread = mix(0.15, 0.55, uSplitBlending);
+    float shMask = 1.0 - smoothstep(0.0, 0.5 + spread * 0.4, balL);
+    float hiMask = smoothstep(0.5 - spread * 0.4, 1.0, balL);
+    float midMask = clamp(1.0 - shMask - hiMask, 0.0, 1.0);
+    col += (hsvToRgb(vec3(uShadowHue, 1.0, 0.5)) - 0.5) * (uShadowSat * shMask * 0.35);
+    col += (hsvToRgb(vec3(uMidtoneHue, 1.0, 0.5)) - 0.5) * (uMidtoneSat * midMask * 0.25);
+    col += (hsvToRgb(vec3(uHighlightHue, 1.0, 0.5)) - 0.5) * (uHighlightSat * hiMask * 0.35);
+    col += (hsvToRgb(vec3(uGlobalHue, 1.0, 0.5)) - 0.5) * (uGlobalSat * 0.25);
+
+    // 5. Film Finish & Temporal Flicker
+    if (uGrain > 0.001) {
+        float gScale = mix(1.0, 3.2, clamp(uGrainSize, 0.0, 1.0));
+        vec2 gUv = floor((gl_FragCoord.xy / gScale)) + fract(uTime * 24.0) * 17.0;
+        float g = (hash12(gUv) - 0.5);
+        float gluma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+        float gWeight = 1.0 - abs(gluma - 0.45) * 1.1;
+        col += g * uGrain * 0.14 * max(gWeight, 0.2);
+    }
+
+    // Matte Fade
+    col = mix(col, vec3(0.06, 0.06, 0.07) + col * 0.86, uFade);
+
+    // Radial Vignette
+    float dVig = distance(vUv, vec2(0.5)) * 1.414;
+    col *= 1.0 - smoothstep(0.45, 1.2, dVig) * uVignette * 0.65;
+
+    // Temporal Light Flicker
+    float flickerMod = 1.0 + sin(uTime * 1.7) * sin(uTime * 0.63) * uFlicker * 0.045;
+    col *= flickerMod;
+
+    col = clamp(col, 0.0, 1.0);
+
+    // Viewfinder-only Exposure Zebras (forced 0.0 on encoder pass)
+    if (uShowZebra > 0.5) {
+        float zl = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        float stripe = step(0.5, fract((gl_FragCoord.x + gl_FragCoord.y) * 0.06 + uTime * 2.0));
+        if (zl > 0.94 && stripe > 0.5) {
+            col = mix(col, vec3(1.0, 0.23, 0.19), 0.75);
+        } else if (zl < 0.03 && stripe > 0.5) {
+            col = mix(col, vec3(0.04, 0.52, 1.0), 0.75);
+        }
+    }
+
+    fragColor = vec4(col, 1.0);
+}
+"""
+    }
+}

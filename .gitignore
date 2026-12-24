@@ -1,0 +1,55 @@
+# Built application files
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Gradle & Build outputs
+.gradle/
+build/
+app/build/
+*/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local configuration & secrets (NEVER commit these)
+local.properties
+*.jks
+*.keystore
+*.pepk
+*.p12
+*.pem
+app/release.jks
+keystore.properties
+github.properties
+
+# Android Studio / IntelliJ IDE
+.idea/
+*.iml
+.navigation/
+misc.xml
+deploymentTargetDropDown.xml
+render.experimental.xml
+workspace.xml
+tasks.xml
+usage.statistics.xml
+assetWizardSettings.xml
+
+# Logs, Crash Dumps & Profiler
+*.log
+*.hprof
+hs_err_pid*
+
+# OS-specific files
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Temporary media / exported test files
+*.mp4
+*.cube

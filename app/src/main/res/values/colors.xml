@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_canvas">#FF000000</color>
+    <color name="surface_capsule">#D91C1C1E</color>
+    <color name="surface_card">#FF1C1C1E</color>
+    <color name="surface_control">#FF2C2C2E</color>
+    <color name="border_hairline">#26FFFFFF</color>
+    <color name="border_subtle">#1AFFFFFF</color>
+    <color name="accent_primary">#FFFF9F0A</color>
+    <color name="accent_record">#FFFF3B30</color>
+    <color name="text_primary">#FFFFFFFF</color>
+    <color name="text_secondary">#FFA1A1A6</color>
+    <color name="track_inactive">#33FFFFFF</color>
+</resources>

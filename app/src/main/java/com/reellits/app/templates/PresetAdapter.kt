@@ -1,0 +1,83 @@
+package com.reellits.app.templates
+
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.view.LayoutInflater
+import android.view.ViewGroup
+import androidx.recyclerview.widget.RecyclerView
+import com.reellits.app.core.CinemaLookParams
+import com.reellits.app.databinding.ItemPresetCardBinding
+
+class PresetAdapter(
+    private val onTapInactive: (CinemaLookParams) -> Unit,
+    private val onTapActive: (CinemaLookParams) -> Unit
+) : RecyclerView.Adapter<PresetAdapter.VH>() {
+
+    private var items: List<CinemaLookParams> = emptyList()
+    private var selectedId: String = "raw_clean"
+
+    fun submit(presets: List<CinemaLookParams>, activeId: String) {
+        items = presets
+        selectedId = activeId
+        notifyDataSetChanged()
+    }
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+        val binding = ItemPresetCardBinding.inflate(
+            LayoutInflater.from(parent.context), parent, false
+        )
+        return VH(binding)
+    }
+
+    override fun onBindViewHolder(holder: VH, position: Int) {
+        val item = items[position]
+        holder.bind(item, item.id == selectedId)
+    }
+
+    override fun getItemCount(): Int = items.size
+
+    inner class VH(private val b: ItemPresetCardBinding) : RecyclerView.ViewHolder(b.root) {
+        fun bind(preset: CinemaLookParams, isSelected: Boolean) {
+            b.presetName.text = preset.name
+            b.presetGlyph.text = glyphFor(preset.iconKey)
+
+            val accentColor = runCatching { Color.parseColor(preset.accentHex) }
+                .getOrDefault(0xFFFF9F0A.toInt())
+
+            val ring = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (isSelected) 0xFF2C2C2E.toInt() else 0xFF1C1C1E.toInt())
+                setStroke(
+                    if (isSelected) dp(2) else dp(1),
+                    if (isSelected) accentColor else 0x26FFFFFF
+                )
+            }
+            b.presetRing.background = ring
+            b.presetGlyph.setTextColor(if (isSelected) accentColor else 0xFFD1D1D6.toInt())
+            b.presetName.setTextColor(if (isSelected) 0xFFFFFFFF.toInt() else 0xFFA1A1A6.toInt())
+
+            b.root.setOnClickListener {
+                if (isSelected) onTapActive(preset) else onTapInactive(preset)
+            }
+        }
+
+        private fun dp(v: Int): Int = (v * b.root.resources.displayMetrics.density).toInt()
+    }
+
+    companion object {
+        fun glyphFor(iconKey: String): String = when (iconKey) {
+            "raw" -> "RAW"
+            "reel" -> "8MM"
+            "cinema" -> "35"
+            "night" -> "T8"
+            "warm" -> "94"
+            "matte" -> "MT"
+            "daylight" -> "SUN"
+            "transit" -> "JD"
+            "neon" -> "NE"
+            "cool" -> "CB"
+            "mono" -> "BW"
+            else -> "LUT"
+        }
+    }
+}

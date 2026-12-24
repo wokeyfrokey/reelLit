@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">reelLits</string>
+    <string name="action_done">DONE</string>
+    <string name="action_edit">EDIT</string>
+    <string name="action_import_lut">+LUT</string>
+    <string name="action_update">UPD</string>
+    <string name="badge_original">ORIGINAL</string>
+    <string name="badge_zebra">ZEBRA</string>
+    <string name="badge_180">180°</string>
+    <string name="badge_auto">AUTO</string>
+    <string name="reset_tab">Reset Tab</string>
+    <string name="permission_rationale">Camera and microphone permissions are required to record film-emulated video.</string>
+</resources>
