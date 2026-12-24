@@ -124,8 +124,12 @@ class CinemaRenderer(
     private var uCalib = -1
     private var uHalation = -1
     private var uBloom = -1
+    private var uLensSoftness = -1
+    private var uHighlightRolloff = -1
     private var uGrain = -1
     private var uGrainSize = -1
+    private var uColorGrain = -1
+    private var uLightLeak = -1
     private var uFade = -1
     private var uVignette = -1
     private var uGateWeave = -1
@@ -134,6 +138,7 @@ class CinemaRenderer(
     private var uFlicker = -1
     private var uShowZebra = -1
     private var uBeforeAfter = -1
+    private var uCompareSplitX = -1
 
     // Pre-allocated scratch buffers (never allocated in onDrawFrame)
     private val stMatrix = FloatArray(16)
@@ -159,6 +164,7 @@ class CinemaRenderer(
     private val pendingLut = AtomicReference<CubeLut?>(null)
     private val showZebraFlag = AtomicBoolean(false)
     private val beforeAfterFlag = AtomicBoolean(false)
+    private val compareSplitXRef = AtomicReference(-1f)
     private val recordingActive = AtomicBoolean(false)
     private val startTimeMs = SystemClock.elapsedRealtime()
 
@@ -241,6 +247,11 @@ class CinemaRenderer(
 
     fun setBeforeAfter(bypass: Boolean) {
         beforeAfterFlag.set(bypass)
+    }
+
+    /** Viewfinder-only split wipe X in [0, 1]; pass negative value to disable. */
+    fun setCompareSplitX(splitX: Float) {
+        compareSplitXRef.set(splitX)
     }
 
     private fun initEgl(surface: Surface) {
@@ -381,8 +392,12 @@ class CinemaRenderer(
         uCalib = GLES30.glGetUniformLocation(compositeProgram, "uCalib")
         uHalation = GLES30.glGetUniformLocation(compositeProgram, "uHalation")
         uBloom = GLES30.glGetUniformLocation(compositeProgram, "uBloom")
+        uLensSoftness = GLES30.glGetUniformLocation(compositeProgram, "uLensSoftness")
+        uHighlightRolloff = GLES30.glGetUniformLocation(compositeProgram, "uHighlightRolloff")
         uGrain = GLES30.glGetUniformLocation(compositeProgram, "uGrain")
         uGrainSize = GLES30.glGetUniformLocation(compositeProgram, "uGrainSize")
+        uColorGrain = GLES30.glGetUniformLocation(compositeProgram, "uColorGrain")
+        uLightLeak = GLES30.glGetUniformLocation(compositeProgram, "uLightLeak")
         uFade = GLES30.glGetUniformLocation(compositeProgram, "uFade")
         uVignette = GLES30.glGetUniformLocation(compositeProgram, "uVignette")
         uGateWeave = GLES30.glGetUniformLocation(compositeProgram, "uGateWeave")
@@ -391,6 +406,7 @@ class CinemaRenderer(
         uFlicker = GLES30.glGetUniformLocation(compositeProgram, "uFlicker")
         uShowZebra = GLES30.glGetUniformLocation(compositeProgram, "uShowZebra")
         uBeforeAfter = GLES30.glGetUniformLocation(compositeProgram, "uBeforeAfter")
+        uCompareSplitX = GLES30.glGetUniformLocation(compositeProgram, "uCompareSplitX")
     }
 
     private fun renderFrame() {
@@ -412,7 +428,7 @@ class CinemaRenderer(
             runBlurPasses(params)
         }
 
-        // Pass 4a: Viewfinder EGLSurface (zebras + before/after allowed)
+        // Pass 4a: Viewfinder EGLSurface (zebras + before/after + split wipe allowed)
         EGL14.eglMakeCurrent(eglDisplay, viewfinderEglSurface, viewfinderEglSurface, eglContext)
         drawPass4(
             width = viewfinderWidth,
@@ -420,7 +436,8 @@ class CinemaRenderer(
             params = params,
             timeSec = timeSec,
             showZebra = if (showZebraFlag.get()) 1f else 0f,
-            beforeAfter = if (beforeAfterFlag.get()) 1f else 0f
+            beforeAfter = if (beforeAfterFlag.get()) 1f else 0f,
+            compareSplitX = compareSplitXRef.get()
         )
 
         // Throttled histogram sampling (~10 fps)
@@ -432,7 +449,7 @@ class CinemaRenderer(
 
         EGL14.eglSwapBuffers(eglDisplay, viewfinderEglSurface)
 
-        // Pass 4b: MediaCodec Input EGLSurface (overlays ALWAYS forced to 0.0)
+        // Pass 4b: MediaCodec Input EGLSurface (overlays ALWAYS forced off)
         if (recordingActive.get() && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
             drawPass4(
@@ -441,7 +458,8 @@ class CinemaRenderer(
                 params = params,
                 timeSec = timeSec,
                 showZebra = 0f,
-                beforeAfter = 0f
+                beforeAfter = 0f,
+                compareSplitX = -1f
             )
             EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, frameTs)
             EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
@@ -492,7 +510,8 @@ class CinemaRenderer(
         params: CinemaLookParams,
         timeSec: Float,
         showZebra: Float,
-        beforeAfter: Float
+        beforeAfter: Float,
+        compareSplitX: Float
     ) {
         GLES30.glViewport(0, 0, width, height)
         GLES30.glUseProgram(compositeProgram)
@@ -569,8 +588,12 @@ class CinemaRenderer(
 
         GLES30.glUniform1f(uHalation, params.halation)
         GLES30.glUniform1f(uBloom, params.bloom)
+        GLES30.glUniform1f(uLensSoftness, params.lensSoftness)
+        GLES30.glUniform1f(uHighlightRolloff, params.highlightRolloff)
         GLES30.glUniform1f(uGrain, params.grain)
         GLES30.glUniform1f(uGrainSize, params.grainSize)
+        GLES30.glUniform1f(uColorGrain, params.colorGrain)
+        GLES30.glUniform1f(uLightLeak, params.lightLeak)
         GLES30.glUniform1f(uFade, params.fade)
         GLES30.glUniform1f(uVignette, params.vignette)
 
@@ -581,6 +604,7 @@ class CinemaRenderer(
 
         GLES30.glUniform1f(uShowZebra, showZebra)
         GLES30.glUniform1f(uBeforeAfter, beforeAfter)
+        GLES30.glUniform1f(uCompareSplitX, compareSplitX)
 
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
@@ -851,8 +875,12 @@ uniform float uSplitBalance;
 uniform float uCalib[6];
 uniform float uHalation;
 uniform float uBloom;
+uniform float uLensSoftness;
+uniform float uHighlightRolloff;
 uniform float uGrain;
 uniform float uGrainSize;
+uniform float uColorGrain;
+uniform float uLightLeak;
 uniform float uFade;
 uniform float uVignette;
 
@@ -863,6 +891,7 @@ uniform float uFlicker;
 
 uniform float uShowZebra;
 uniform float uBeforeAfter;
+uniform float uCompareSplitX;
 
 vec3 sampleCam(vec2 uv) {
     vec2 t = (uStMatrix * vec4(clamp(uv, 0.0, 1.0), 0.0, 1.0)).xy;
@@ -959,10 +988,11 @@ void main() {
     col -= uBlacks * smoothstep(0.35, 0.0, luma) * 0.25;
     col = (col - 0.35 * (1.0 - luma)) * (1.0 + uDehaze * 0.30) + 0.35 * (1.0 - luma);
 
-    // 1/4-res blur consumers: Clarity, Halation, Bloom
-    if (uHalation > 0.001 || uBloom > 0.001 || abs(uClarity) > 0.001) {
+    // 1/4-res blur consumers: Clarity, Halation, Bloom, Lens Softness
+    if (uHalation > 0.001 || uBloom > 0.001 || abs(uClarity) > 0.001 || uLensSoftness > 0.001) {
         vec3 blurCol = texture(uBlurTex, clamp(uv, 0.0, 1.0)).rgb;
         col += (col - blurCol) * (uClarity * 0.45);
+        col = mix(col, blurCol, uLensSoftness * 0.55);
         col += blurCol * vec3(1.15, 0.42, 0.20) * (uHalation * 0.65);
         col += blurCol * (uBloom * 0.55);
     }
@@ -1023,13 +1053,33 @@ void main() {
     col += (hsvToRgb(vec3(uGlobalHue, 1.0, 0.5)) - 0.5) * (uGlobalSat * 0.25);
 
     // 5. Film Finish & Temporal Flicker
+    if (uHighlightRolloff > 0.001) {
+        float roll = uHighlightRolloff * 1.4;
+        col = col / (1.0 + col * roll) * (1.0 + roll * 0.55);
+    }
+
     if (uGrain > 0.001) {
         float gScale = mix(1.0, 3.2, clamp(uGrainSize, 0.0, 1.0));
         vec2 gUv = floor((gl_FragCoord.xy / gScale)) + fract(uTime * 24.0) * 17.0;
-        float g = (hash12(gUv) - 0.5);
+        float gMono = (hash12(gUv) - 0.5);
+        vec3 gVec = vec3(gMono);
+        if (uColorGrain > 0.001) {
+            vec3 gCol = vec3(
+                hash12(gUv + vec2(11.7, 3.1)) - 0.5,
+                gMono,
+                hash12(gUv + vec2(5.3, 19.4)) - 0.5
+            );
+            gVec = mix(gVec, gCol, clamp(uColorGrain, 0.0, 1.0));
+        }
         float gluma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
         float gWeight = 1.0 - abs(gluma - 0.45) * 1.1;
-        col += g * uGrain * 0.14 * max(gWeight, 0.2);
+        col += gVec * uGrain * 0.14 * max(gWeight, 0.2);
+    }
+
+    if (uLightLeak > 0.001) {
+        float leakBand = smoothstep(0.62, 0.0, abs(vUv.x - 0.08 + sin(uTime * 0.45) * 0.06))
+            * smoothstep(1.0, 0.15, vUv.y);
+        col += vec3(1.0, 0.36, 0.12) * leakBand * uLightLeak * 0.42;
     }
 
     // Matte Fade

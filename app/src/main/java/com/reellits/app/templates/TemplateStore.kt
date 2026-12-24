@@ -86,6 +86,7 @@ class TemplateStore(context: Context) {
             put("clarity", p.clarity.toDouble())
             put("chromaAberration", p.chromaAberration.toDouble())
             put("sharpen", p.sharpen.toDouble())
+            put("lensSoftness", p.lensSoftness.toDouble())
             put("lumaCurve", curveToJson(p.lumaCurve))
             put("redCurve", curveToJson(p.redCurve))
             put("greenCurve", curveToJson(p.greenCurve))
@@ -119,8 +120,11 @@ class TemplateStore(context: Context) {
             put("calibBlueSat", p.calibBlueSat.toDouble())
             put("halation", p.halation.toDouble())
             put("bloom", p.bloom.toDouble())
+            put("highlightRolloff", p.highlightRolloff.toDouble())
             put("grain", p.grain.toDouble())
             put("grainSize", p.grainSize.toDouble())
+            put("colorGrain", p.colorGrain.toDouble())
+            put("lightLeak", p.lightLeak.toDouble())
             put("fade", p.fade.toDouble())
             put("vignette", p.vignette.toDouble())
             // reelLits motion additions
@@ -129,10 +133,11 @@ class TemplateStore(context: Context) {
             put("rollingShake", p.rollingShake.toDouble())
             put("flicker", p.flicker.toDouble())
             put("aspectGate", p.aspectGate.name)
+            put("aspectRatio", p.aspectGate.name)
         }
 
         fun fromJson(o: JSONObject): CinemaLookParams {
-            val gateName = o.optString("aspectGate", AspectGate.FULL_16_9.name)
+            val gateName = o.optString("aspectGate", o.optString("aspectRatio", AspectGate.FULL_16_9.name))
             val gate = AspectGate.entries.find { it.name == gateName } ?: AspectGate.FULL_16_9
             val hslArr = o.optJSONArray("hslBands")
             val hsl = List(HslBand.entries.size) { i ->
@@ -163,10 +168,11 @@ class TemplateStore(context: Context) {
                 clarity = o.optDouble("clarity", 0.0).toFloat(),
                 chromaAberration = o.optDouble("chromaAberration", 0.0).toFloat(),
                 sharpen = o.optDouble("sharpen", 0.0).toFloat(),
-                lumaCurve = curveFromJson(o.optJSONArray("lumaCurve")),
-                redCurve = curveFromJson(o.optJSONArray("redCurve")),
-                greenCurve = curveFromJson(o.optJSONArray("greenCurve")),
-                blueCurve = curveFromJson(o.optJSONArray("blueCurve")),
+                lensSoftness = o.optDouble("lensSoftness", 0.0).toFloat(),
+                lumaCurve = curveFromJson(o.optJSONArray("lumaCurve") ?: o.optJSONArray("curveLuma")),
+                redCurve = curveFromJson(o.optJSONArray("redCurve") ?: o.optJSONArray("curveRed")),
+                greenCurve = curveFromJson(o.optJSONArray("greenCurve") ?: o.optJSONArray("curveGreen")),
+                blueCurve = curveFromJson(o.optJSONArray("blueCurve") ?: o.optJSONArray("curveBlue")),
                 vibrance = o.optDouble("vibrance", 0.0).toFloat(),
                 saturation = o.optDouble("saturation", 0.0).toFloat(),
                 hslBands = hsl,
@@ -188,8 +194,11 @@ class TemplateStore(context: Context) {
                 calibBlueSat = o.optDouble("calibBlueSat", 0.0).toFloat(),
                 halation = o.optDouble("halation", 0.0).toFloat(),
                 bloom = o.optDouble("bloom", 0.0).toFloat(),
+                highlightRolloff = o.optDouble("highlightRolloff", 0.0).toFloat(),
                 grain = o.optDouble("grain", 0.0).toFloat(),
                 grainSize = o.optDouble("grainSize", 0.5).toFloat(),
+                colorGrain = o.optDouble("colorGrain", 0.0).toFloat(),
+                lightLeak = o.optDouble("lightLeak", 0.0).toFloat(),
                 fade = o.optDouble("fade", 0.0).toFloat(),
                 vignette = o.optDouble("vignette", 0.0).toFloat(),
                 gateWeave = o.optDouble("gateWeave", 0.0).toFloat(),

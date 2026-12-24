@@ -79,6 +79,7 @@ data class CinemaLookParams(
     // Optics & Detail
     val chromaAberration: Float = 0f,     // 0..1
     val sharpen: Float = 0f,              // 0..1
+    val lensSoftness: Float = 0f,         // 0..1
 
     // Tone Curves (sorted control points in [0, 1])
     val lumaCurve: List<CurvePoint> = DEFAULT_CURVE,
@@ -114,8 +115,11 @@ data class CinemaLookParams(
     // Film Finish / Effects
     val halation: Float = 0f,             // 0..1
     val bloom: Float = 0f,                // 0..1
+    val highlightRolloff: Float = 0f,     // 0..1
     val grain: Float = 0f,                // 0..1
     val grainSize: Float = 0.5f,          // 0..1
+    val colorGrain: Float = 0f,           // 0..1
+    val lightLeak: Float = 0f,            // 0..1
     val fade: Float = 0f,                 // 0..1
     val vignette: Float = 0f,             // 0..1
 
@@ -128,7 +132,7 @@ data class CinemaLookParams(
 ) {
     /** True when the 1/4-res Gaussian ping-pong blur pass can be completely skipped. */
     val needsBlurPass: Boolean
-        get() = halation > 0.001f || bloom > 0.001f || abs(clarity) > 0.001f
+        get() = halation > 0.001f || bloom > 0.001f || abs(clarity) > 0.001f || lensSoftness > 0.001f
 
     fun curveFor(channel: CurveChannel): List<CurvePoint> = when (channel) {
         CurveChannel.LUMA -> lumaCurve

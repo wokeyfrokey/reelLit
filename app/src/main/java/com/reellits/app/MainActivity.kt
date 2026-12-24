@@ -715,9 +715,13 @@ class MainActivity : AppCompatActivity() {
                     highlightHue = 0f, highlightSat = 0f, globalHue = 0f, globalSat = 0f,
                     splitBlending = 0.5f, splitBalance = 0f
                 )
-                EditorTab.EFFECTS -> p.copy(halation = 0f, bloom = 0f, grain = 0f, grainSize = 0.5f, fade = 0f, vignette = 0f)
+                EditorTab.EFFECTS -> p.copy(
+                    halation = 0f, bloom = 0f, highlightRolloff = 0f,
+                    grain = 0f, grainSize = 0.5f, colorGrain = 0f, lightLeak = 0f,
+                    fade = 0f, vignette = 0f
+                )
                 EditorTab.DETAIL -> p.copy(sharpen = 0f, clarity = 0f)
-                EditorTab.OPTICS -> p.copy(chromaAberration = 0f, vignette = 0f)
+                EditorTab.OPTICS -> p.copy(chromaAberration = 0f, lensSoftness = 0f, vignette = 0f)
                 EditorTab.CALIB -> p.copy(
                     calibRedHue = 0f, calibRedSat = 0f, calibGreenHue = 0f,
                     calibGreenSat = 0f, calibBlueHue = 0f, calibBlueSat = 0f
