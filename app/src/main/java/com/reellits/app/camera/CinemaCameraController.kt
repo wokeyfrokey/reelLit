@@ -170,11 +170,14 @@ class CinemaCameraController(
         handler?.post {
             if (index !in lenses.indices) return@post
             activeLensIndex = index
+            // A lock captured on the old lens belongs to that sensor's photometry:
+            // clear it so the new stream never starts with stale AE_LOCK/AUTO-AF.
+            aeAfLocked = false
             val lens = lenses[index]
             // Validate FPS against the newly selected lens
             if (config.targetFps !in lens.supportedFps) {
                 val fallback = lens.supportedFps.minByOrNull { abs(it - config.targetFps) } ?: 30
-                config = config.copy(targetFps = fallback)
+                config = resnapShutter180(config, config.copy(targetFps = fallback))
             }
             if (lens.logicalCameraId != logicalCameraId) {
                 openCameraInternal(lens.logicalCameraId)
@@ -182,6 +185,22 @@ class CinemaCameraController(
                 updateRepeatingRequest()
             }
         }
+    }
+
+    /**
+     * Keeps a 180-degree shutter meaningful across frame-rate changes: if the
+     * live manual shutter equals the OLD fps's 1/(2*fps) stop (within 2%),
+     * re-snap it to the NEW fps's stop (e.g. 1/48s -> 1/60s on 24->30) and
+     * re-clamp under the new frame duration. Values the user placed anywhere
+     * else are left untouched.
+     */
+    private fun resnapShutter180(prev: Config, next: Config): Config {
+        if (prev.targetFps == next.targetFps) return next
+        val prev180 = 1_000_000_000L / (2L * prev.targetFps)
+        val current = next.manualShutterNs ?: (if (next.shutter180Lock) prev180 else return next)
+        if (kotlin.math.abs(current - prev180) > prev180 * 0.02) return next
+        val new180 = 1_000_000_000L / (2L * next.targetFps)
+        return next.copy(manualShutterNs = new180.coerceAtMost(1_000_000_000L / next.targetFps - 1L))
     }
 
     fun updateConfig(transform: (Config) -> Config) {
@@ -193,6 +212,7 @@ class CinemaCameraController(
                 val fallback = lens.supportedFps.minByOrNull { abs(it - next.targetFps) } ?: 30
                 next = next.copy(targetFps = fallback)
             }
+            next = resnapShutter180(prev, next)
             config = next
             if (prev.use4k != next.use4k) {
                 recreateSession()

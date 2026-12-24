@@ -1591,6 +1591,12 @@ class MainActivity : AppCompatActivity() {
                     }
                     activeLensIdx = idx
                     cameraController.selectLens(idx)
+                    // Lens switch clears the AF/AE lock contract (controller
+                    // drops aeAfLocked); mirror it so the badge can't strand.
+                    if (afLocked) {
+                        afLocked = false
+                        b.afLockBadge.visibility = View.GONE
+                    }
                     rebuildLensCapsule()
                 }
             }

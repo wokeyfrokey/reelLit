@@ -221,10 +221,20 @@ class FilmVideoRecorder(private val context: Context) {
 
         val uri = pendingUri
         pendingUri = null
-        if (uri != null) {
+        if (uri == null) return null
+        // An aborted / ultra-short clip must NEVER be published: when the muxer
+        // never started (or muxer.stop() failed for want of samples) the file
+        // is a 0-byte unplayable .mp4 -> delete the row instead of finalizing
+        // a corrupt entry into DCIM/reelLits.
+        val valid = muxerStarted && runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize >= 1024L } ?: false
+        }.getOrDefault(false)
+        if (valid) {
             finalizePendingUri(uri)
+            return uri
         }
-        return uri
+        runCatching { context.contentResolver.delete(uri, null, null) }
+        return null
     }
 
     private fun pumpAudioLoop() {
