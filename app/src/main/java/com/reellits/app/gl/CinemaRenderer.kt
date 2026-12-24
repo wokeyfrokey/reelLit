@@ -736,6 +736,10 @@ class CinemaRenderer(
             GLES30.glFramebufferTexture2D(
                 GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, texs[idx], 0
             )
+            val fbStatus = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+            if (fbStatus != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                android.util.Log.e("CinemaRenderer", "Blur FBO[$idx] incomplete: 0x${fbStatus.toString(16)}")
+            }
         }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
@@ -841,6 +845,11 @@ class CinemaRenderer(
             GLES30.glAttachShader(prog, vs)
             GLES30.glAttachShader(prog, fs)
             GLES30.glLinkProgram(prog)
+            val status = IntArray(1)
+            GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, status, 0)
+            if (status[0] == 0) {
+                android.util.Log.e("CinemaRenderer", "Program link failed: ${GLES30.glGetProgramInfoLog(prog)}")
+            }
             GLES30.glDeleteShader(vs)
             GLES30.glDeleteShader(fs)
         }
@@ -850,6 +859,11 @@ class CinemaRenderer(
         return GLES30.glCreateShader(type).also { s ->
             GLES30.glShaderSource(s, src)
             GLES30.glCompileShader(s)
+            val status = IntArray(1)
+            GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, status, 0)
+            if (status[0] == 0) {
+                android.util.Log.e("CinemaRenderer", "Shader compile failed ($type): ${GLES30.glGetShaderInfoLog(s)}")
+            }
         }
     }
 

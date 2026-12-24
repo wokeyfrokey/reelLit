@@ -327,6 +327,7 @@ class FilmVideoRecorder(private val context: Context) {
     }
 
     private fun writeSidecarJson(displayName: String, preset: CinemaLookParams) {
+        var uri: Uri? = null
         runCatching {
             val values = ContentValues().apply {
                 put(MediaStore.Files.FileColumns.DISPLAY_NAME, displayName)
@@ -335,13 +336,15 @@ class FilmVideoRecorder(private val context: Context) {
                 put(MediaStore.Files.FileColumns.IS_PENDING, 1)
             }
             val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val uri = context.contentResolver.insert(collection, values) ?: return
-            context.contentResolver.openOutputStream(uri)?.use { out ->
+            uri = context.contentResolver.insert(collection, values) ?: return
+            context.contentResolver.openOutputStream(uri!!)?.use { out ->
                 out.write(TemplateStore.toJson(preset).toString(2).toByteArray())
             }
             values.clear()
             values.put(MediaStore.Files.FileColumns.IS_PENDING, 0)
-            context.contentResolver.update(uri, values, null, null)
+            context.contentResolver.update(uri!!, values, null, null)
+        }.onFailure {
+            uri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
         }
     }
 

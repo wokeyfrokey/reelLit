@@ -42,6 +42,7 @@ import com.reellits.app.gl.CinemaRenderer
 import com.reellits.app.lut.BuiltInFilmLuts
 import com.reellits.app.lut.CubeLutParser
 import com.reellits.app.templates.PresetAdapter
+import com.reellits.app.templates.PresetArchive
 import com.reellits.app.templates.TemplateStore
 import com.reellits.app.ui.views.ColorWheelView
 import com.reellits.app.ui.views.ToneCurveView
@@ -223,6 +224,32 @@ class MainActivity : AppCompatActivity() {
         setupBackNavigation()
         checkForUpdates()
         ensurePermissionsAndStart()
+        handleIncomingPresetIntent(intent)
+    }
+
+    private fun handleIncomingPresetIntent(intent: android.content.Intent?) {
+        if (intent?.action != android.content.Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        lifecycleScope.launch {
+            val stream = contentResolver.openInputStream(uri) ?: return@launch
+            val result = stream.use { PresetArchive.importFrom(this@MainActivity, it) }
+            result.onSuccess { imported ->
+                imported.customLut?.let { lut ->
+                    customLuts[lut.id] = lut
+                    renderer.uploadLut(lut)
+                }
+                presets.add(imported.params)
+                templateStore.saveAll(presets)
+                activePreset = imported.params
+                uploadCurrentLut()
+                renderer.setParams(activePreset)
+                updateFormatPill()
+                presetAdapter.submit(presets, activePreset.id)
+                Toast.makeText(this@MainActivity, "Imported ${imported.params.name}", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(this@MainActivity, "Preset import failed: ${it.message}", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun setupTopBar() {

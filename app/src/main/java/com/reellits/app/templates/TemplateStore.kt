@@ -145,18 +145,39 @@ class TemplateStore(context: Context) {
             put("lightLeakSpeed", p.lightLeakSpeed.toDouble())
             put("lightLeakEdge", p.lightLeakEdge.name)
             put("lightLeakTone", p.lightLeakTone.name)
+            // §5.2 nested motion block (ignored by phosLit)
+            put("motion", JSONObject().apply {
+                put("gateWeave", p.gateWeave.toDouble())
+                put("imperfectionShake", p.imperfectionShake.toDouble())
+                put("rollingShake", p.rollingShake.toDouble())
+                put("flicker", p.flicker.toDouble())
+                put("aspectGate", p.aspectGate.name)
+                put("reelCadence", p.reelCadence.name)
+                put("frameOffsetJitter", p.frameOffsetJitter.toDouble())
+                put("frameLineSlip", p.frameLineSlip.toDouble())
+                put("lightLeakIntensity", p.lightLeakIntensity.toDouble())
+                put("lightLeakFrequency", p.lightLeakFrequency.toDouble())
+                put("lightLeakSpeed", p.lightLeakSpeed.toDouble())
+                put("lightLeakEdge", p.lightLeakEdge.name)
+                put("lightLeakTone", p.lightLeakTone.name)
+            })
         }
 
         fun fromJson(o: JSONObject): CinemaLookParams {
-            val gateName = o.optString("aspectGate", o.optString("aspectRatio", AspectGate.FULL_16_9.name))
-            val gate = AspectGate.entries.find { it.name == gateName } ?: AspectGate.FULL_16_9
-            val cadenceName = o.optString("reelCadence", com.reellits.app.core.ReelCadence.NATIVE.name)
+            val m = o.optJSONObject("motion")
+            val gateName = m?.optString("aspectGate", "")?.ifBlank { null }
+                ?: o.optString("aspectGate", o.optString("aspectRatio", AspectGate.FULL_16_9.name))
+            val gate = AspectGate.entries.find { it.name == gateName || it.label == gateName } ?: AspectGate.FULL_16_9
+            val cadenceName = m?.optString("reelCadence", "")?.ifBlank { null }
+                ?: o.optString("reelCadence", com.reellits.app.core.ReelCadence.NATIVE.name)
             val cadence = com.reellits.app.core.ReelCadence.entries.find { it.name == cadenceName }
                 ?: com.reellits.app.core.ReelCadence.NATIVE
-            val leakEdgeName = o.optString("lightLeakEdge", com.reellits.app.core.LightLeakEdge.LEFT.name)
+            val leakEdgeName = m?.optString("lightLeakEdge", "")?.ifBlank { null }
+                ?: o.optString("lightLeakEdge", com.reellits.app.core.LightLeakEdge.LEFT.name)
             val leakEdge = com.reellits.app.core.LightLeakEdge.entries.find { it.name == leakEdgeName }
                 ?: com.reellits.app.core.LightLeakEdge.LEFT
-            val leakToneName = o.optString("lightLeakTone", com.reellits.app.core.LightLeakTone.AMBER_BURN.name)
+            val leakToneName = m?.optString("lightLeakTone", "")?.ifBlank { null }
+                ?: o.optString("lightLeakTone", com.reellits.app.core.LightLeakTone.AMBER_BURN.name)
             val leakTone = com.reellits.app.core.LightLeakTone.entries.find { it.name == leakToneName }
                 ?: com.reellits.app.core.LightLeakTone.AMBER_BURN
             val hslArr = o.optJSONArray("hslBands")
