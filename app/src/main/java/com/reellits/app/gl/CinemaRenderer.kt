@@ -632,7 +632,10 @@ class CinemaRenderer(
         GLES30.glUniform1i(uBlurIsOes, 1)
         GLES30.glUniformMatrix4fv(uBlurStMatrix, 1, false, stMatrix, 0)
         GLES30.glUniform2f(uBlurContentScale, 1f, 1f)
-        GLES30.glUniform1f(uBlurThreshold, if (params.clarity != 0f || params.lensSoftness > 0.001f) 0.0f else 0.78f)
+        // Softness is a Stage-1 direct-camera mix and NEVER uses this FBO;
+        // forcing threshold 0 here used to ungate halation/bloom across the
+        // whole frame the moment softness rose (tinted full-frame wash).
+        GLES30.glUniform1f(uBlurThreshold, if (params.clarity != 0f) 0.0f else 0.78f)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
         // Pass 2: Vertical blur fboA -> fboB
@@ -779,7 +782,7 @@ class CinemaRenderer(
 
         GLES30.glUniform1f(uHalation, params.halation)
         GLES30.glUniform1f(uBloom, params.bloom)
-        GLES30.glUniform1f(uLensSoftness, params.lensSoftness)
+        GLES30.glUniform1f(uLensSoftness, params.lensSoftness.coerceIn(0f, 1f))
         GLES30.glUniform1f(uHighlightRolloff, params.highlightRolloff)
         GLES30.glUniform1f(uGrain, params.grain)
         GLES30.glUniform1f(uGrainSize, params.grainSize)
@@ -1320,18 +1323,38 @@ void main() {
     float frameLineMask = 1.0;
     uv = applySuper8ReelMotion(uv, frameLineMask);
 
-    // 2. Pre-LUT: Edge-weighted radial chromatic aberration (phosLit cubic falloff)
-    vec3 col;
+    // 2a. Stage-1 OPTICS — Lens Softness: color-neutral, energy-conserving
+    // 9-tap radial blur sampled DIRECTLY from the camera frame (never the
+    // bright-pass uBlurTex) with fixed virtual texels (1920x1080 space) so the
+    // diffusion radius is identical in viewfinder, 1080p and 4K exports.
+    // Kernel weights sum to exactly 1.0 (0.2 + 4x0.125 + 4x0.075): zero
+    // brightness gain, zero channel skew; strict mix blend, never additive.
+    // Runs BEFORE chromatic aberration so fringes are never smeared, and
+    // uLensSoftness <= 0.001 is a bit-exact no-op (zero extra taps).
+    vec3 col = sampleCam(uv);
+    if (uLensSoftness > 0.001) {
+        vec2 stepUv = vec2(1.0 / 1920.0, 1.0 / 1080.0) * mix(1.0, 3.5, uLensSoftness);
+        vec3 soft = col * 0.2
+            + sampleCam(uv + vec2(stepUv.x, 0.0)) * 0.125
+            + sampleCam(uv - vec2(stepUv.x, 0.0)) * 0.125
+            + sampleCam(uv + vec2(0.0, stepUv.y)) * 0.125
+            + sampleCam(uv - vec2(0.0, stepUv.y)) * 0.125
+            + sampleCam(uv + stepUv) * 0.075
+            + sampleCam(uv - stepUv) * 0.075
+            + sampleCam(uv + vec2(stepUv.x, -stepUv.y)) * 0.075
+            + sampleCam(uv + vec2(-stepUv.x, stepUv.y)) * 0.075;
+        col = mix(col, soft, clamp(uLensSoftness * 0.75, 0.0, 0.75));
+    }
+
+    // 2b. Pre-LUT: Edge-weighted radial chromatic aberration (phosLit cubic falloff)
     vec2 caCentered = uv - 0.5;
     if (uChromaAb > 0.001) {
         vec2 off = caCentered * dot(caCentered, caCentered) * (uChromaAb * 0.018);
         col = vec3(
             sampleCam(uv + off).r,
-            sampleCam(uv).g,
+            col.g,
             sampleCam(uv - off).b
         );
-    } else {
-        col = sampleCam(uv);
     }
 
     // 5-tap unsharp mask sharpen
@@ -1383,11 +1406,12 @@ void main() {
     // AFTER the tone curve, BEFORE the LUT). Blur lives in full content space —
     // remap through this draw's own framing crop (identical transform to
     // sampleCam) so viewfinder and encoder glow land on the same scene point.
-    if (uHalation > 0.001 || uBloom > 0.001 || abs(uClarity) > 0.001 || uLensSoftness > 0.001) {
+    // Lens Softness is NOT here anymore: it is a Stage-1 neutral camera-space
+    // mix; sharing this thresholded field caused a full-frame tinted wash.
+    if (uHalation > 0.001 || uBloom > 0.001 || abs(uClarity) > 0.001) {
         vec2 blurUv = (uv - 0.5) * uContentScale + 0.5;
         vec3 blurCol = texture(uBlurTex, clamp(blurUv, 0.0, 1.0)).rgb;
         col += (col - blurCol) * (uClarity * 0.6);
-        col = mix(col, blurCol, uLensSoftness * 0.55);
         // Halation: red-orange scatter added onto the bright-pass field
         // (phosLit coefficients: vec3(1.0, 0.24, 0.04) * uHalation * 1.15)
         if (uHalation > 0.001) {

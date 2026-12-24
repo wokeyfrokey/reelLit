@@ -59,3 +59,5 @@ Desktop.ini
 .env
 tools/*.exe
 android-github-updater-kit.zip
+
+.kotlin/

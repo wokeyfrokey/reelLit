@@ -159,7 +159,7 @@ data class CinemaLookParams(
 ) {
     /** True when the 1/4-res Gaussian ping-pong blur pass can be completely skipped. */
     val needsBlurPass: Boolean
-        get() = halation > 0.001f || bloom > 0.001f || abs(clarity) > 0.001f || lensSoftness > 0.001f
+        get() = halation > 0.001f || bloom > 0.001f || abs(clarity) > 0.001f
 
     fun curveFor(channel: CurveChannel): List<CurvePoint> = when (channel) {
         CurveChannel.LUMA -> lumaCurve
