@@ -188,7 +188,14 @@ class CinemaRenderer(
     private var firstVideoPtsNs: Long = -1L
     private var lastVideoPtsNs: Long = -1L
 
-    private val frameAvailableRunnable = Runnable { renderFrame() }
+    private val frameAvailableRunnable = Runnable {
+        // A GL-thread exception must never crash the app mid-preview: log and
+        // keep the pipeline; the next ingested frame retries from a consistent
+        // encoder-restore state (drawPass4 is stateless between frames).
+        runCatching { renderFrame() }.onFailure {
+            android.util.Log.e("CinemaRenderer", "renderFrame failed", it)
+        }
+    }
 
     fun attachViewfinder(surface: Surface, width: Int, height: Int) {
         viewfinderWidth = width.coerceAtLeast(1)
@@ -237,6 +244,12 @@ class CinemaRenderer(
             val cfg = eglConfig ?: return@post
             val attrs = intArrayOf(EGL14.EGL_NONE)
             encoderEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg, surface, attrs, 0)
+            if (encoderEglSurface == EGL14.EGL_NO_SURFACE) {
+                android.util.Log.e(
+                    "CinemaRenderer",
+                    "eglCreateWindowSurface(encoder) failed: 0x${EGL14.eglGetError().toString(16)}"
+                )
+            }
             firstVideoPtsNs = -1L
             lastVideoPtsNs = -1L
             lastEncodedFrameTs = -1L
@@ -244,12 +257,25 @@ class CinemaRenderer(
         }
     }
 
+    /**
+     * Blocks (briefly) until the GL thread has actually destroyed the encoder
+     * EGL surface: FilmVideoRecorder.stop() releases the underlying codec
+     * Surface right after this call, and any still-queued encoder draw against
+     * that released native window can SIGSEGV the EGL driver.
+     */
     fun detachEncoderSurface() {
         recordingActive.set(false)
         firstVideoPtsNs = -1L
         lastVideoPtsNs = -1L
         lastEncodedFrameTs = -1L
-        glHandler?.post { detachEncoderSurfaceInternal() }
+        val h = glHandler
+        if (h == null) return
+        val done = java.util.concurrent.CountDownLatch(1)
+        h.post {
+            detachEncoderSurfaceInternal()
+            done.countDown()
+        }
+        runCatching { done.await(300L, java.util.concurrent.TimeUnit.MILLISECONDS) }
     }
 
     fun setParams(params: CinemaLookParams) {
@@ -394,84 +420,84 @@ class CinemaRenderer(
 
         // Compile shader programs & cache all uniform locations
         blurProgram = createProgram(QUAD_VERTEX_SHADER, BLUR_FRAGMENT_SHADER)
-        uBlurTex = GLES30.glGetUniformLocation(blurProgram, "uTex")
-        uBlurOesTex = GLES30.glGetUniformLocation(blurProgram, "uOesFallback")
-        uBlurTexel = GLES30.glGetUniformLocation(blurProgram, "uTexel")
-        uBlurDir = GLES30.glGetUniformLocation(blurProgram, "uDir")
-        uBlurIsOes = GLES30.glGetUniformLocation(blurProgram, "uIsOes")
-        uBlurThreshold = GLES30.glGetUniformLocation(blurProgram, "uThreshold")
-        uBlurStMatrix = GLES30.glGetUniformLocation(blurProgram, "uStMatrix")
-        uBlurContentScale = GLES30.glGetUniformLocation(blurProgram, "uContentScale")
+        uBlurTex = loc(blurProgram, "uTex")
+        uBlurOesTex = loc(blurProgram, "uOesFallback")
+        uBlurTexel = loc(blurProgram, "uTexel")
+        uBlurDir = loc(blurProgram, "uDir")
+        uBlurIsOes = loc(blurProgram, "uIsOes")
+        uBlurThreshold = loc(blurProgram, "uThreshold")
+        uBlurStMatrix = loc(blurProgram, "uStMatrix")
+        uBlurContentScale = loc(blurProgram, "uContentScale")
 
         compositeProgram = createProgram(QUAD_VERTEX_SHADER, PASS4_FRAGMENT_SHADER)
-        uOesTex = GLES30.glGetUniformLocation(compositeProgram, "uOesTex")
-        uBlurInputTex = GLES30.glGetUniformLocation(compositeProgram, "uBlurTex")
-        uLutTex = GLES30.glGetUniformLocation(compositeProgram, "uLutTex")
-        uCurveTex = GLES30.glGetUniformLocation(compositeProgram, "uCurveTex")
-        uStMatrix = GLES30.glGetUniformLocation(compositeProgram, "uStMatrix")
-        uTime = GLES30.glGetUniformLocation(compositeProgram, "uTime")
-        uTexelSize = GLES30.glGetUniformLocation(compositeProgram, "uTexelSize")
-        uSurfaceAspect = GLES30.glGetUniformLocation(compositeProgram, "uSurfaceAspect")
-        uAspectGate = GLES30.glGetUniformLocation(compositeProgram, "uAspectGate")
-        uContentScale = GLES30.glGetUniformLocation(compositeProgram, "uContentScale")
-        uLutSize = GLES30.glGetUniformLocation(compositeProgram, "uLutSize")
-        uFrameAspect = GLES30.glGetUniformLocation(compositeProgram, "uFrameAspect")
+        uOesTex = loc(compositeProgram, "uOesTex")
+        uBlurInputTex = loc(compositeProgram, "uBlurTex")
+        uLutTex = loc(compositeProgram, "uLutTex")
+        uCurveTex = loc(compositeProgram, "uCurveTex")
+        uStMatrix = loc(compositeProgram, "uStMatrix")
+        uTime = loc(compositeProgram, "uTime")
+        uTexelSize = loc(compositeProgram, "uTexelSize")
+        uSurfaceAspect = loc(compositeProgram, "uSurfaceAspect")
+        uAspectGate = loc(compositeProgram, "uAspectGate")
+        uContentScale = loc(compositeProgram, "uContentScale")
+        uLutSize = loc(compositeProgram, "uLutSize")
+        uFrameAspect = loc(compositeProgram, "uFrameAspect")
 
-        uIntensity = GLES30.glGetUniformLocation(compositeProgram, "uIntensity")
-        uExposureEv = GLES30.glGetUniformLocation(compositeProgram, "uExposureEv")
-        uWarmth = GLES30.glGetUniformLocation(compositeProgram, "uWarmth")
-        uTint = GLES30.glGetUniformLocation(compositeProgram, "uTint")
-        uBrightness = GLES30.glGetUniformLocation(compositeProgram, "uBrightness")
-        uContrast = GLES30.glGetUniformLocation(compositeProgram, "uContrast")
-        uWhites = GLES30.glGetUniformLocation(compositeProgram, "uWhites")
-        uBlacks = GLES30.glGetUniformLocation(compositeProgram, "uBlacks")
-        uShadows = GLES30.glGetUniformLocation(compositeProgram, "uShadows")
-        uHighlights = GLES30.glGetUniformLocation(compositeProgram, "uHighlights")
-        uDehaze = GLES30.glGetUniformLocation(compositeProgram, "uDehaze")
-        uClarity = GLES30.glGetUniformLocation(compositeProgram, "uClarity")
-        uChromaAb = GLES30.glGetUniformLocation(compositeProgram, "uChromaAb")
-        uSharpen = GLES30.glGetUniformLocation(compositeProgram, "uSharpen")
-        uVibrance = GLES30.glGetUniformLocation(compositeProgram, "uVibrance")
-        uSaturation = GLES30.glGetUniformLocation(compositeProgram, "uSaturation")
-        uHslHue = GLES30.glGetUniformLocation(compositeProgram, "uHslHue")
-        uHslSat = GLES30.glGetUniformLocation(compositeProgram, "uHslSat")
-        uHslLum = GLES30.glGetUniformLocation(compositeProgram, "uHslLum")
-        uShadowHue = GLES30.glGetUniformLocation(compositeProgram, "uShadowHue")
-        uShadowSat = GLES30.glGetUniformLocation(compositeProgram, "uShadowSat")
-        uMidtoneHue = GLES30.glGetUniformLocation(compositeProgram, "uMidtoneHue")
-        uMidtoneSat = GLES30.glGetUniformLocation(compositeProgram, "uMidtoneSat")
-        uHighlightHue = GLES30.glGetUniformLocation(compositeProgram, "uHighlightHue")
-        uHighlightSat = GLES30.glGetUniformLocation(compositeProgram, "uHighlightSat")
-        uGlobalHue = GLES30.glGetUniformLocation(compositeProgram, "uGlobalHue")
-        uGlobalSat = GLES30.glGetUniformLocation(compositeProgram, "uGlobalSat")
-        uSplitBlending = GLES30.glGetUniformLocation(compositeProgram, "uSplitBlending")
-        uSplitBalance = GLES30.glGetUniformLocation(compositeProgram, "uSplitBalance")
-        uCalib = GLES30.glGetUniformLocation(compositeProgram, "uCalib")
-        uHalation = GLES30.glGetUniformLocation(compositeProgram, "uHalation")
-        uBloom = GLES30.glGetUniformLocation(compositeProgram, "uBloom")
-        uLensSoftness = GLES30.glGetUniformLocation(compositeProgram, "uLensSoftness")
-        uHighlightRolloff = GLES30.glGetUniformLocation(compositeProgram, "uHighlightRolloff")
-        uGrain = GLES30.glGetUniformLocation(compositeProgram, "uGrain")
-        uGrainSize = GLES30.glGetUniformLocation(compositeProgram, "uGrainSize")
-        uColorGrain = GLES30.glGetUniformLocation(compositeProgram, "uColorGrain")
-        uLightLeak = GLES30.glGetUniformLocation(compositeProgram, "uLightLeak")
-        uFade = GLES30.glGetUniformLocation(compositeProgram, "uFade")
-        uVignette = GLES30.glGetUniformLocation(compositeProgram, "uVignette")
-        uGateWeave = GLES30.glGetUniformLocation(compositeProgram, "uGateWeave")
-        uImperfectionShake = GLES30.glGetUniformLocation(compositeProgram, "uImperfectionShake")
-        uRollingShake = GLES30.glGetUniformLocation(compositeProgram, "uRollingShake")
-        uFlicker = GLES30.glGetUniformLocation(compositeProgram, "uFlicker")
-        uReelFps = GLES30.glGetUniformLocation(compositeProgram, "uReelFps")
-        uFrameOffsetJitter = GLES30.glGetUniformLocation(compositeProgram, "uFrameOffsetJitter")
-        uFrameLineSlip = GLES30.glGetUniformLocation(compositeProgram, "uFrameLineSlip")
-        uLightLeakIntensity = GLES30.glGetUniformLocation(compositeProgram, "uLightLeakIntensity")
-        uLightLeakFrequency = GLES30.glGetUniformLocation(compositeProgram, "uLightLeakFrequency")
-        uLightLeakSpeed = GLES30.glGetUniformLocation(compositeProgram, "uLightLeakSpeed")
-        uLightLeakEdge = GLES30.glGetUniformLocation(compositeProgram, "uLightLeakEdge")
-        uLightLeakTone = GLES30.glGetUniformLocation(compositeProgram, "uLightLeakTone")
-        uShowZebra = GLES30.glGetUniformLocation(compositeProgram, "uShowZebra")
-        uBeforeAfter = GLES30.glGetUniformLocation(compositeProgram, "uBeforeAfter")
-        uCompareSplitX = GLES30.glGetUniformLocation(compositeProgram, "uCompareSplitX")
+        uIntensity = loc(compositeProgram, "uIntensity")
+        uExposureEv = loc(compositeProgram, "uExposureEv")
+        uWarmth = loc(compositeProgram, "uWarmth")
+        uTint = loc(compositeProgram, "uTint")
+        uBrightness = loc(compositeProgram, "uBrightness")
+        uContrast = loc(compositeProgram, "uContrast")
+        uWhites = loc(compositeProgram, "uWhites")
+        uBlacks = loc(compositeProgram, "uBlacks")
+        uShadows = loc(compositeProgram, "uShadows")
+        uHighlights = loc(compositeProgram, "uHighlights")
+        uDehaze = loc(compositeProgram, "uDehaze")
+        uClarity = loc(compositeProgram, "uClarity")
+        uChromaAb = loc(compositeProgram, "uChromaAb")
+        uSharpen = loc(compositeProgram, "uSharpen")
+        uVibrance = loc(compositeProgram, "uVibrance")
+        uSaturation = loc(compositeProgram, "uSaturation")
+        uHslHue = loc(compositeProgram, "uHslHue")
+        uHslSat = loc(compositeProgram, "uHslSat")
+        uHslLum = loc(compositeProgram, "uHslLum")
+        uShadowHue = loc(compositeProgram, "uShadowHue")
+        uShadowSat = loc(compositeProgram, "uShadowSat")
+        uMidtoneHue = loc(compositeProgram, "uMidtoneHue")
+        uMidtoneSat = loc(compositeProgram, "uMidtoneSat")
+        uHighlightHue = loc(compositeProgram, "uHighlightHue")
+        uHighlightSat = loc(compositeProgram, "uHighlightSat")
+        uGlobalHue = loc(compositeProgram, "uGlobalHue")
+        uGlobalSat = loc(compositeProgram, "uGlobalSat")
+        uSplitBlending = loc(compositeProgram, "uSplitBlending")
+        uSplitBalance = loc(compositeProgram, "uSplitBalance")
+        uCalib = loc(compositeProgram, "uCalib")
+        uHalation = loc(compositeProgram, "uHalation")
+        uBloom = loc(compositeProgram, "uBloom")
+        uLensSoftness = loc(compositeProgram, "uLensSoftness")
+        uHighlightRolloff = loc(compositeProgram, "uHighlightRolloff")
+        uGrain = loc(compositeProgram, "uGrain")
+        uGrainSize = loc(compositeProgram, "uGrainSize")
+        uColorGrain = loc(compositeProgram, "uColorGrain")
+        uLightLeak = loc(compositeProgram, "uLightLeak")
+        uFade = loc(compositeProgram, "uFade")
+        uVignette = loc(compositeProgram, "uVignette")
+        uGateWeave = loc(compositeProgram, "uGateWeave")
+        uImperfectionShake = loc(compositeProgram, "uImperfectionShake")
+        uRollingShake = loc(compositeProgram, "uRollingShake")
+        uFlicker = loc(compositeProgram, "uFlicker")
+        uReelFps = loc(compositeProgram, "uReelFps")
+        uFrameOffsetJitter = loc(compositeProgram, "uFrameOffsetJitter")
+        uFrameLineSlip = loc(compositeProgram, "uFrameLineSlip")
+        uLightLeakIntensity = loc(compositeProgram, "uLightLeakIntensity")
+        uLightLeakFrequency = loc(compositeProgram, "uLightLeakFrequency")
+        uLightLeakSpeed = loc(compositeProgram, "uLightLeakSpeed")
+        uLightLeakEdge = loc(compositeProgram, "uLightLeakEdge")
+        uLightLeakTone = loc(compositeProgram, "uLightLeakTone")
+        uShowZebra = loc(compositeProgram, "uShowZebra")
+        uBeforeAfter = loc(compositeProgram, "uBeforeAfter")
+        uCompareSplitX = loc(compositeProgram, "uCompareSplitX")
     }
 
     private fun renderFrame() {
@@ -539,27 +565,49 @@ class CinemaRenderer(
             frameTs != lastEncodedFrameTs
         ) {
             lastEncodedFrameTs = frameTs
-            EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
-            drawPass4(
-                width = encoderWidth,
-                height = encoderHeight,
-                params = params,
-                timeSec = timeSec,
-                showZebra = 0f,
-                beforeAfter = 0f,
-                compareSplitX = -1f
+            val encoderCurrent = EGL14.eglMakeCurrent(
+                eglDisplay, encoderEglSurface, encoderEglSurface, eglContext
             )
-            if (firstVideoPtsNs < 0L) {
-                firstVideoPtsNs = frameTs
+            if (!encoderCurrent) {
+                android.util.Log.e(
+                    "CinemaRenderer",
+                    "eglMakeCurrent(encoder) failed: 0x${EGL14.eglGetError().toString(16)}; dropping encode frame"
+                )
+            } else {
+                try {
+                    drawPass4(
+                        width = encoderWidth,
+                        height = encoderHeight,
+                        params = params,
+                        timeSec = timeSec,
+                        showZebra = 0f,
+                        beforeAfter = 0f,
+                        compareSplitX = -1f
+                    )
+                    if (firstVideoPtsNs < 0L) {
+                        firstVideoPtsNs = frameTs
+                    }
+                    var relativePtsNs = (frameTs - firstVideoPtsNs).coerceAtLeast(0L)
+                    if (lastVideoPtsNs >= 0L && relativePtsNs <= lastVideoPtsNs) {
+                        relativePtsNs = lastVideoPtsNs + 1L
+                    }
+                    lastVideoPtsNs = relativePtsNs
+                    EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, relativePtsNs)
+                    if (!EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)) {
+                        android.util.Log.e(
+                            "CinemaRenderer",
+                            "encoder eglSwapBuffers failed: 0x${EGL14.eglGetError().toString(16)}"
+                        )
+                    }
+                } finally {
+                    // ALWAYS restore the viewfinder current — even if a draw or
+                    // swap throws — otherwise every later viewfinder GL call
+                    // lands on the encoder surface (black preview / leaked frameTs).
+                    EGL14.eglMakeCurrent(
+                        eglDisplay, viewfinderEglSurface, viewfinderEglSurface, eglContext
+                    )
+                }
             }
-            var relativePtsNs = (frameTs - firstVideoPtsNs).coerceAtLeast(0L)
-            if (lastVideoPtsNs >= 0L && relativePtsNs <= lastVideoPtsNs) {
-                relativePtsNs = lastVideoPtsNs + 1L
-            }
-            lastVideoPtsNs = relativePtsNs
-            EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, relativePtsNs)
-            EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
-            EGL14.eglMakeCurrent(eglDisplay, viewfinderEglSurface, viewfinderEglSurface, eglContext)
         }
     }
 
@@ -825,6 +873,15 @@ class CinemaRenderer(
             GLES30.glDeleteTextures(2, intArrayOf(blurTexA, blurTexB), 0)
             blurFboA = 0; blurFboB = 0; blurTexA = 0; blurTexB = 0
         }
+    }
+
+    private fun loc(program: Int, name: String): Int {
+        val l = GLES30.glGetUniformLocation(program, name)
+        if (l == -1) {
+            // Dead/typoed uniform name: slider would silently do nothing.
+            android.util.Log.w("CinemaRenderer", "Uniform '$name' missing or optimized out")
+        }
+        return l
     }
 
     private fun uploadIdentityLut() {

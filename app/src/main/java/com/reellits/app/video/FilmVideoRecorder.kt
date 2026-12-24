@@ -50,7 +50,7 @@ class FilmVideoRecorder(private val context: Context) {
     private var audioTrackIndex = -1
     private var videoConfigReady = false
     private var audioConfigReady = false
-    private var muxerStarted = false
+    @Volatile private var muxerStarted = false
 
     private val isRecording = AtomicBoolean(false)
     private var audioThread: Thread? = null
@@ -81,8 +81,7 @@ class FilmVideoRecorder(private val context: Context) {
         pfd = fd
 
         val bitrate = if (maxOf(width, height) >= 3840) 32_000_000 else 16_000_000
-        val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+        val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
@@ -98,11 +97,22 @@ class FilmVideoRecorder(private val context: Context) {
             setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
             setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
         }
-        val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-            configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val vCodec: MediaCodec
+        val surface: Surface
+        try {
+            vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
+                configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
+            surface = vCodec.createInputSurface()
+            vCodec.start()
+        } catch (t: Throwable) {
+            // Encoder unavailable: never leave the IS_PENDING 0-byte row behind.
+            runCatching { context.contentResolver.delete(videoUri, null, null) }
+            runCatching { fd.close() }
+            pendingUri = null
+            pfd = null
+            return null
         }
-        val surface = vCodec.createInputSurface()
-        vCodec.start()
         videoEncoder = vCodec
         inputSurface = surface
 
@@ -139,9 +149,23 @@ class FilmVideoRecorder(private val context: Context) {
             }
         }.getOrDefault(false)
 
-        muxer = MediaMuxer(fd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
-            setOrientationHint(orientationHint)
+        val mux = runCatching {
+            MediaMuxer(fd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
+                setOrientationHint(orientationHint)
+            }
+        }.getOrElse {
+            runCatching { videoEncoder?.stop() }
+            runCatching { videoEncoder?.release() }
+            videoEncoder = null
+            runCatching { inputSurface?.release() }
+            inputSurface = null
+            runCatching { context.contentResolver.delete(videoUri, null, null) }
+            runCatching { fd.close() }
+            pendingUri = null
+            pfd = null
+            return null
         }
+        muxer = mux
         videoTrackIndex = -1
         audioTrackIndex = -1
         videoConfigReady = false
@@ -152,10 +176,13 @@ class FilmVideoRecorder(private val context: Context) {
         // Save matching JSON recipe sidecar in Documents/reelLits/
         writeSidecarJson("$baseName.json", preset)
 
+        // Both pump threads outlive stop()'s codec release on slow joins;
+        // any codec/Muxer IllegalStateException they then hit must die with
+        // the thread, never as an uncaught exception crashing the app.
         if (useAudio) {
-            audioThread = Thread({ pumpAudioLoop() }, "reelLits-audio").also { it.start() }
+            audioThread = Thread({ runCatching { pumpAudioLoop() } }, "reelLits-audio").also { it.start() }
         }
-        muxerThread = Thread({ drainMuxerLoop(useAudio) }, "reelLits-muxer").also { it.start() }
+        muxerThread = Thread({ runCatching { drainMuxerLoop(useAudio) } }, "reelLits-muxer").also { it.start() }
 
         return RecordingSession(surface, width, height, videoUri)
     }
@@ -205,10 +232,16 @@ class FilmVideoRecorder(private val context: Context) {
         val codec = audioEncoder ?: return
         val pcmBuf = ByteArray(2048)
         var totalAudioSamples = 0L
-
+        var readErrors = 0
         while (isRecording.get()) {
             val read = rec.read(pcmBuf, 0, pcmBuf.size)
-            if (read <= 0) continue
+            if (read <= 0) {
+                // A dead AudioRecord returns negative instantly; without a cap
+                // this turns into a hot 100% CPU spin until stop().
+                if (++readErrors > 250) break
+                continue
+            }
+            readErrors = 0
             val inIdx = codec.dequeueInputBuffer(10_000)
             if (inIdx >= 0) {
                 val buf = codec.getInputBuffer(inIdx) ?: continue

@@ -37,13 +37,17 @@ class LiveHistogramView @JvmOverloads constructor(
     private val path = Path()
 
     fun updateBins(l: IntArray, r: IntArray, g: IntArray, b: IntArray) {
-        System.arraycopy(l, 0, luma, 0, 256)
-        System.arraycopy(r, 0, rBins, 0, 256)
-        System.arraycopy(g, 0, gBins, 0, 256)
-        System.arraycopy(b, 0, bBins, 0, 256)
-        shadowClipped = (luma[0] + luma[1] + luma[2]) > 8
-        highlightClipped = (luma[253] + luma[254] + luma[255]) > 8
-        postInvalidateOnAnimation()
+        // Called from the GL render thread; bin arrays are read by onDraw on
+        // the UI thread, so the copy must hop threads to stay race-free.
+        post {
+            System.arraycopy(l, 0, luma, 0, 256)
+            System.arraycopy(r, 0, rBins, 0, 256)
+            System.arraycopy(g, 0, gBins, 0, 256)
+            System.arraycopy(b, 0, bBins, 0, 256)
+            shadowClipped = (luma[0] + luma[1] + luma[2]) > 8
+            highlightClipped = (luma[253] + luma[254] + luma[255]) > 8
+            invalidate()
+        }
     }
 
     override fun onDraw(canvas: Canvas) {

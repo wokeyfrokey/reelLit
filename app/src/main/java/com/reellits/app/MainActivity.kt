@@ -507,6 +507,11 @@ class MainActivity : AppCompatActivity() {
         b.popoverResRow.removeAllViews()
         listOf(false to "1080P", true to "4K").forEach { (use4k, label) ->
             b.popoverResRow.addView(makePopoverChip(label, cfg.use4k == use4k) {
+                if (isRecording && cfg.use4k != use4k) {
+                    // Session recreation mid-encode starves the shared stream.
+                    Toast.makeText(this, "Stop recording to change resolution", Toast.LENGTH_SHORT).show()
+                    return@makePopoverChip
+                }
                 cameraController.updateConfig { it.copy(use4k = use4k) }
                 updateFormatPill()
                 rebuildFormatPopover()
@@ -1432,6 +1437,13 @@ class MainActivity : AppCompatActivity() {
                 setTypeface(typeface, if (selected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
                 setOnClickListener {
                     haptic(it)
+                    if (isRecording) {
+                        // Reopening the HAL / resizing the stream mid-encode
+                        // stalls the shared SurfaceTexture and can corrupt the
+                        // in-flight MediaCodec input surface.
+                        Toast.makeText(this@MainActivity, "Stop recording to switch lens", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
                     activeLensIdx = idx
                     cameraController.selectLens(idx)
                     rebuildLensCapsule()
@@ -1567,6 +1579,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pushUndoSnapshot() {
+        // Deduplicate: touching a slider/label without actually changing the
+        // look must not eat one of the 30 undo slots nor wipe the redo stack.
+        if (undoStack.lastOrNull() == activePreset) return
         if (undoStack.size >= 30) undoStack.removeFirst()
         undoStack.addLast(activePreset)
         redoStack.clear()

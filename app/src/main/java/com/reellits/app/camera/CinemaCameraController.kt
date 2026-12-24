@@ -77,6 +77,45 @@ class CinemaCameraController(
     private var exposureRange: Range<Long> = Range(100_000L, 1_000_000_000L / 10L)
     private var sensorOrientation: Int = 90
     @Volatile private var aeAfLocked: Boolean = false
+    // Monotonic open-generation counter: invalidates stale StateCallback /
+    // onConfigured results when lenses are switched rapidly, preventing a
+    // leaked second CameraDevice or a dead session being adopted.
+    @Volatile private var openGeneration: Int = 0
+
+    /**
+     * Maps a normalized portrait-display touch point into sensor active-array
+     * space by the camera's reported SENSOR_ORIENTATION. Without this, a tap in
+     * the upper-right focuses a region rotated 90deg away on every phone.
+     */
+    private fun displayNormToSensor(normX: Float, normY: Float): Pair<Float, Float> {
+        val x = normX.coerceIn(0f, 1f)
+        val y = normY.coerceIn(0f, 1f)
+        return when (sensorOrientation) {
+            90 -> y to (1f - x)
+            180 -> (1f - x) to (1f - y)
+            270 -> (1f - y) to x
+            else -> x to y
+        }
+    }
+
+    /** Builds an in-bounds metering rect around a normalized DISPLAY point. */
+    private fun meteringRectFor(
+        activeArray: android.graphics.Rect,
+        normX: Float,
+        normY: Float
+    ): MeteringRectangle {
+        val (sx, sy) = displayNormToSensor(normX, normY)
+        val cx = (sx * activeArray.width()).roundToInt()
+        val cy = (sy * activeArray.height()).roundToInt()
+        val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).roundToInt()
+        val rx = (cx - half).coerceIn(0, activeArray.width() - 1)
+        val ry = (cy - half).coerceIn(0, activeArray.height() - 1)
+        // Width/height must keep the rect fully inside the active array;
+        // out-of-bounds rectangles are silently dropped by the HAL.
+        val rw = (half * 2).coerceIn(1, activeArray.width() - rx)
+        val rh = (half * 2).coerceIn(1, activeArray.height() - ry)
+        return MeteringRectangle(rx, ry, rw, rh, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+    }
 
     fun getEvRange(): Range<Int> = evRange
     fun getEvStepSize(): Float = evStepSize
@@ -104,6 +143,7 @@ class CinemaCameraController(
     }
 
     fun stop() {
+        openGeneration++ // invalidate any in-flight open/session callbacks
         val h = handler
         val t = thread
         if (h != null && t != null) {
@@ -160,17 +200,7 @@ class CinemaCameraController(
             val device = cameraDevice ?: return@post
             val chars = runCatching { cameraManager.getCameraCharacteristics(device.id) }.getOrNull() ?: return@post
             val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
-
-            val cx = (normX.coerceIn(0f, 1f) * activeArray.width()).roundToInt()
-            val cy = (normY.coerceIn(0f, 1f) * activeArray.height()).roundToInt()
-            val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).roundToInt()
-            val rect = MeteringRectangle(
-                (cx - half).coerceIn(0, activeArray.width() - 1),
-                (cy - half).coerceIn(0, activeArray.height() - 1),
-                (half * 2).coerceAtMost(activeArray.width()),
-                (half * 2).coerceAtMost(activeArray.height()),
-                MeteringRectangle.METERING_WEIGHT_MAX - 1
-            )
+            val rect = meteringRectFor(activeArray, normX, normY)
 
             runCatching {
                 val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
@@ -203,16 +233,7 @@ class CinemaCameraController(
             }
             val chars = runCatching { cameraManager.getCameraCharacteristics(device.id) }.getOrNull() ?: return@post
             val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
-            val cx = (normX.coerceIn(0f, 1f) * activeArray.width()).roundToInt()
-            val cy = (normY.coerceIn(0f, 1f) * activeArray.height()).roundToInt()
-            val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).roundToInt()
-            val rect = MeteringRectangle(
-                (cx - half).coerceIn(0, activeArray.width() - 1),
-                (cy - half).coerceIn(0, activeArray.height() - 1),
-                (half * 2).coerceAtMost(activeArray.width()),
-                (half * 2).coerceAtMost(activeArray.height()),
-                MeteringRectangle.METERING_WEIGHT_MAX - 1
-            )
+            val rect = meteringRectFor(activeArray, normX, normY)
             runCatching {
                 val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                     applyBaseSettings(this)
@@ -342,22 +363,35 @@ class CinemaCameraController(
     private fun openCameraInternal(cameraId: String) {
         closeSessionAndDevice()
         logicalCameraId = cameraId
+        val gen = ++openGeneration
         runCatching {
             cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
+                    if (gen != openGeneration) {
+                        // Stale open from a superseded lens switch: close, never adopt.
+                        runCatching { device.close() }
+                        return
+                    }
                     cameraDevice = device
-                    recreateSession()
+                    recreateSession(gen, device)
                 }
 
                 override fun onDisconnected(device: CameraDevice) {
-                    device.close()
-                    if (cameraDevice === device) cameraDevice = null
+                    runCatching { device.close() }
+                    if (gen == openGeneration && cameraDevice === device) {
+                        cameraDevice = null
+                        captureSession = null
+                        listener.onError("Camera disconnected (another app or the system took it over)")
+                    }
                 }
 
                 override fun onError(device: CameraDevice, error: Int) {
-                    device.close()
-                    if (cameraDevice === device) cameraDevice = null
-                    listener.onError("Camera2 error: $error")
+                    runCatching { device.close() }
+                    if (gen == openGeneration && cameraDevice === device) {
+                        cameraDevice = null
+                        captureSession = null
+                        listener.onError("Camera2 error: $error")
+                    }
                 }
             }, handler)
         }.onFailure {
@@ -365,8 +399,8 @@ class CinemaCameraController(
         }
     }
 
-    private fun recreateSession() {
-        val device = cameraDevice ?: return
+    private fun recreateSession(gen: Int = openGeneration, owner: CameraDevice? = cameraDevice) {
+        val device = owner ?: return
         val texture = surfaceTexture ?: return
         val h = handler ?: return
 
@@ -386,11 +420,19 @@ class CinemaCameraController(
             { command -> h.post(command) },
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
+                    // Adopt only if this session still belongs to the current
+                    // generation AND the current device (rapid switches and
+                    // post-disconnect callbacks must not resurrect dead state).
+                    if (gen != openGeneration || cameraDevice !== device) {
+                        runCatching { session.close() }
+                        return
+                    }
                     captureSession = session
                     updateRepeatingRequest()
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
+                    if (gen != openGeneration) return
                     listener.onError("CaptureSession configuration failed")
                 }
             }
@@ -433,13 +475,15 @@ class CinemaCameraController(
         val fps = config.targetFps.coerceIn(24, 60)
         builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
 
-        val frameDurationNs = 1_000_000_000L / fps
-        val lockShutterNs = 1_000_000_000L / (2L * fps)
+            val frameDurationNs = 1_000_000_000L / fps
+            val lockShutterNs = 1_000_000_000L / (2L * fps)
 
-        if (config.shutter180Lock || config.manualIso != null || config.manualShutterNs != null) {
-            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-            val expNs = (config.manualShutterNs ?: lockShutterNs)
-                .coerceIn(exposureRange.lower, exposureRange.upper)
+            if (config.shutter180Lock || config.manualIso != null || config.manualShutterNs != null) {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                // Exposure can never exceed the frame duration or the HAL
+                // rejects/drops the request silently (fps collapse).
+                val expNs = (config.manualShutterNs ?: lockShutterNs)
+                    .coerceIn(exposureRange.lower, minOf(exposureRange.upper, frameDurationNs - 1L))
             val iso = (config.manualIso ?: lastReportedIso)
                 .coerceIn(isoRange.lower, isoRange.upper)
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
