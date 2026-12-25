@@ -39,7 +39,8 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class CinemaRenderer(
     private val onSurfaceTextureReady: (SurfaceTexture) -> Unit,
-    private val onHistogramSample: ((luma: IntArray, r: IntArray, g: IntArray, b: IntArray) -> Unit)? = null
+    private val onHistogramSample: ((luma: IntArray, r: IntArray, g: IntArray, b: IntArray) -> Unit)? = null,
+    private val onRawSceneLuma: ((luma: Float) -> Unit)? = null
 ) {
     private var glThread: HandlerThread? = null
     private var glHandler: Handler? = null
@@ -75,6 +76,10 @@ class CinemaRenderer(
     private var blurWidth = 0
     private var blurHeight = 0
 
+    // Dedicated pre-grade raw metering FBO (64x36 full-frame downsample)
+    private var meterFbo = 0
+    private var meterTex = 0
+
     // Geometry VAO/VBO
     private var vao = 0
     private var vbo = 0
@@ -82,8 +87,11 @@ class CinemaRenderer(
     // Shader programs
     private var blurProgram = 0
     private var compositeProgram = 0
+    private var meterProgram = 0
 
     // Cached uniform locations (zero-alloc render path)
+    private var uMeterOesTex = -1
+    private var uMeterStMatrix = -1
     private var uBlurTex = -1
     private var uBlurOesTex = -1
     private var uBlurTexel = -1
@@ -181,6 +189,18 @@ class CinemaRenderer(
     private val histG = IntArray(256)
     private val histB = IntArray(256)
     private var lastHistMs = 0L
+
+    // Pre-allocated async PBO state for raw pre-grade metering (zero GL-thread stall)
+    private val meterW = 64
+    private val meterH = 36
+    private val meterSizeBytes = meterW * meterH * 4
+    private val meterPbo = IntArray(2)
+    private val meterFences = LongArray(2)
+    private var meterPboIndex = 0
+    @Volatile private var meterPboPrimed = false
+    private var meterErrorLogged = false
+    private var lastMeterMs = 0L
+    private val rawMeteringEnabled = AtomicBoolean(false)
 
     private val paramsRef = AtomicReference(CinemaLookParams())
     private val curveDirty = AtomicBoolean(true)
@@ -320,6 +340,13 @@ class CinemaRenderer(
         activeFps = fps.coerceIn(12, 60).toFloat()
     }
 
+    /** Enables the raw pre-grade PBO metering pass (only needed in S / ISO-Priority modes). */
+    fun setRawMeteringEnabled(enabled: Boolean) {
+        if (rawMeteringEnabled.getAndSet(enabled) != enabled && !enabled) {
+            meterPboPrimed = false
+        }
+    }
+
     private fun initEgl(surface: Surface) {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         val version = IntArray(2)
@@ -429,6 +456,10 @@ class CinemaRenderer(
         uploadCurveTextureIfDirty(paramsRef.get())
 
         // Compile shader programs & cache all uniform locations
+        meterProgram = createProgram(QUAD_VERTEX_SHADER, METER_FRAGMENT_SHADER)
+        uMeterOesTex = loc(meterProgram, "uOesTex")
+        uMeterStMatrix = loc(meterProgram, "uStMatrix")
+
         blurProgram = createProgram(QUAD_VERTEX_SHADER, BLUR_FRAGMENT_SHADER)
         uBlurTex = loc(blurProgram, "uTex")
         uBlurOesTex = loc(blurProgram, "uOesFallback")
@@ -545,6 +576,7 @@ class CinemaRenderer(
         }
 
         // Pass 4a: Viewfinder EGLSurface (zebras + before/after + split wipe allowed)
+        val nowMs = SystemClock.elapsedRealtime()
         EGL14.eglMakeCurrent(eglDisplay, viewfinderEglSurface, viewfinderEglSurface, eglContext)
         drawPass4(
             width = viewfinderWidth,
@@ -557,7 +589,6 @@ class CinemaRenderer(
         )
 
         // Throttled histogram sampling (~10 fps)
-        val nowMs = SystemClock.elapsedRealtime()
         if (onHistogramSample != null && nowMs - lastHistMs >= 95L) {
             lastHistMs = nowMs
             sampleHistogram()
@@ -619,6 +650,14 @@ class CinemaRenderer(
                     )
                 }
             }
+        }
+
+        // Throttled async-PBO raw pre-grade metering (~10 fps) for semi-auto AE:
+        // runs AFTER both viewfinder and encoder swaps so it never delays display
+        // or recording, and skips completely in Full Auto (P) and Full Manual (M).
+        if (onRawSceneLuma != null && rawMeteringEnabled.get() && nowMs - lastMeterMs >= 95L) {
+            lastMeterMs = nowMs
+            sampleRawSceneLuma()
         }
     }
 
@@ -884,6 +923,200 @@ class CinemaRenderer(
         onHistogramSample?.invoke(histLuma, histR, histG, histB)
     }
 
+    private fun ensureMeterFbo(): Boolean {
+        if (meterFbo != 0) return true
+        val fbos = IntArray(1)
+        val texs = IntArray(1)
+        GLES30.glGenFramebuffers(1, fbos, 0)
+        GLES30.glGenTextures(1, texs, 0)
+        meterFbo = fbos[0]
+        meterTex = texs[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, meterTex)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, meterW, meterH, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+        )
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, meterFbo)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, meterTex, 0
+        )
+        val fbStatus = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        if (fbStatus != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            android.util.Log.e("CinemaRenderer", "Meter FBO incomplete: 0x${fbStatus.toString(16)}")
+            deleteMeterFbo()
+            return false
+        }
+
+        GLES30.glGenBuffers(2, meterPbo, 0)
+        for (i in 0..1) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, meterPbo[i])
+            GLES30.glBufferData(
+                GLES30.GL_PIXEL_PACK_BUFFER, meterSizeBytes, null, GLES30.GL_STREAM_READ
+            )
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        meterPboIndex = 0
+        meterPboPrimed = false
+        meterErrorLogged = false
+        return true
+    }
+
+    private fun deleteMeterFbo() {
+        for (i in 0..1) {
+            if (meterFences[i] != 0L) {
+                GLES30.glDeleteSync(meterFences[i])
+                meterFences[i] = 0L
+            }
+        }
+        if (meterPbo[0] != 0 || meterPbo[1] != 0) {
+            GLES30.glDeleteBuffers(2, meterPbo, 0)
+            meterPbo[0] = 0
+            meterPbo[1] = 0
+        }
+        meterPboPrimed = false
+        if (meterFbo != 0) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(meterFbo), 0)
+            GLES30.glDeleteTextures(1, intArrayOf(meterTex), 0)
+            meterFbo = 0
+            meterTex = 0
+        }
+    }
+
+    /**
+     * Downsamples the raw, ungraded OES camera frame into a 64x36 FBO and reads
+     * back via double-buffered async PBOs + fence sync (strictly non-blocking)
+     * to compute a centre-weighted Rec.709 average luma in [0, 1] for semi-auto AE.
+     */
+    private fun sampleRawSceneLuma() {
+        if (meterProgram == 0 || oesTextureId == 0) return
+        if (!ensureMeterFbo()) return
+
+        // Drain any prior unrelated GL error so we only report meter-pass failures.
+        while (GLES30.glGetError() != GLES30.GL_NO_ERROR) { /* drain */ }
+
+        val writeIdx = meterPboIndex
+        val readIdx = 1 - writeIdx
+
+        // Check previous read PBO fence before doing any map (strictly non-blocking).
+        var readReady = false
+        if (meterPboPrimed) {
+            val readFence = meterFences[readIdx]
+            if (readFence == 0L) {
+                readReady = true
+            } else {
+                val status = GLES30.glClientWaitSync(readFence, 0, 0L)
+                if (status == GLES30.GL_ALREADY_SIGNALED || status == GLES30.GL_CONDITION_SATISFIED) {
+                    GLES30.glDeleteSync(readFence)
+                    meterFences[readIdx] = 0L
+                    readReady = true
+                } else {
+                    // GPU still packing the previous sample; retry on next tick without blocking.
+                    return
+                }
+            }
+        }
+
+        // Also avoid overwriting writeIdx if an older fence on it is still in flight.
+        val writeFence = meterFences[writeIdx]
+        if (writeFence != 0L) {
+            val status = GLES30.glClientWaitSync(writeFence, 0, 0L)
+            if (status == GLES30.GL_ALREADY_SIGNALED || status == GLES30.GL_CONDITION_SATISFIED) {
+                GLES30.glDeleteSync(writeFence)
+                meterFences[writeIdx] = 0L
+            } else {
+                return
+            }
+        }
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, meterFbo)
+        GLES30.glViewport(0, 0, meterW, meterH)
+        GLES30.glUseProgram(meterProgram)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        GLES30.glUniform1i(uMeterOesTex, 0)
+        GLES30.glUniformMatrix4fv(uMeterStMatrix, 1, false, stMatrix, 0)
+        GLES30.glBindVertexArray(vao)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+        // Issue asynchronous GPU -> PBO pack for the current frame + fence.
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, meterPbo[writeIdx])
+        GLES30.glReadPixels(0, 0, meterW, meterH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0)
+        meterFences[writeIdx] = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+
+        val err = GLES30.glGetError()
+        if (err != GLES30.GL_NO_ERROR) {
+            if (!meterErrorLogged) {
+                meterErrorLogged = true
+                android.util.Log.e("CinemaRenderer", "Raw meter pass GL error: 0x${err.toString(16)}")
+            }
+            if (meterFences[writeIdx] != 0L) {
+                GLES30.glDeleteSync(meterFences[writeIdx])
+                meterFences[writeIdx] = 0L
+            }
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            return
+        }
+
+        // Read back the signaled PREVIOUS sample's PBO (no CPU stall).
+        var lumaSample = -1f
+        if (readReady) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, meterPbo[readIdx])
+            val mapped = GLES30.glMapBufferRange(
+                GLES30.GL_PIXEL_PACK_BUFFER, 0, meterSizeBytes, GLES30.GL_MAP_READ_BIT
+            ) as? ByteBuffer
+            if (mapped != null) {
+                try {
+                    mapped.position(0)
+                    var weightedSum = 0.0
+                    var weightTotal = 0.0
+                    val cx = (meterW - 1) * 0.5
+                    val cy = (meterH - 1) * 0.5
+                    val invRx = 2.0 / meterW
+                    val invRy = 2.0 / meterH
+                    var idx = 0
+                    for (py in 0 until meterH) {
+                        val dy = (py - cy) * invRy
+                        val dy2 = dy * dy
+                        for (px in 0 until meterW) {
+                            val dx = (px - cx) * invRx
+                            val r2 = dx * dx + dy2
+                            // Centre-weighted: ~1.0 at center, ~0.25 toward outer corners.
+                            val w = 0.25 + 0.75 * kotlin.math.exp(-r2 * 1.8)
+                            val base = idx * 4
+                            val r = mapped.get(base).toInt() and 0xFF
+                            val g = mapped.get(base + 1).toInt() and 0xFF
+                            val b = mapped.get(base + 2).toInt() and 0xFF
+                            val y = (r * 0.2126 + g * 0.7152 + b * 0.0722) / 255.0
+                            weightedSum += y * w
+                            weightTotal += w
+                            idx++
+                        }
+                    }
+                    if (weightTotal > 0.0) {
+                        lumaSample = (weightedSum / weightTotal).toFloat().coerceIn(0f, 1f)
+                    }
+                } finally {
+                    GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
+                }
+            }
+        }
+
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        meterPboIndex = readIdx
+        meterPboPrimed = true
+
+        if (lumaSample >= 0f) {
+            onRawSceneLuma?.invoke(lumaSample)
+        }
+    }
+
     private fun ensureBlurFbos(w: Int, h: Int) {
         val nw = w.coerceAtLeast(64)
         val nh = h.coerceAtLeast(64)
@@ -1008,12 +1241,14 @@ class CinemaRenderer(
     private fun releaseAll() {
         detachEncoderSurfaceInternal()
         deleteBlurFbos()
+        deleteMeterFbo()
         surfaceTexture?.release()
         surfaceTexture = null
         if (oesTextureId != 0) {
             GLES30.glDeleteTextures(3, intArrayOf(oesTextureId, lutTextureId, curveTextureId), 0)
             oesTextureId = 0; lutTextureId = 0; curveTextureId = 0
         }
+        if (meterProgram != 0) { GLES30.glDeleteProgram(meterProgram); meterProgram = 0 }
         if (blurProgram != 0) { GLES30.glDeleteProgram(blurProgram); blurProgram = 0 }
         if (compositeProgram != 0) { GLES30.glDeleteProgram(compositeProgram); compositeProgram = 0 }
         if (vao != 0) { GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0); vao = 0 }
@@ -1090,6 +1325,20 @@ out vec2 vUv;
 void main() {
     vUv = aUv;
     gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+
+        // Raw pre-grade OES passthrough for 64x36 centre-weighted AE metering
+        private const val METER_FRAGMENT_SHADER = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform samplerExternalOES uOesTex;
+uniform mat4 uStMatrix;
+void main() {
+    vec2 t = (uStMatrix * vec4(clamp(vUv, 0.0, 1.0), 0.0, 1.0)).xy;
+    fragColor = vec4(texture(uOesTex, clamp(t, 0.0, 1.0)).rgb, 1.0);
 }
 """
 
@@ -1278,7 +1527,8 @@ vec2 applySuper8ReelMotion(vec2 uv, out float frameLineMask) {
     float c = cos(angle);
     float s = sin(angle);
     vec2 centered = uv - 0.5;
-    centered = mat2(c, -s, s, c) * centered;
+    float jitterOverscan = 1.0 + uFrameOffsetJitter * 0.018;
+    centered = (mat2(c, -s, s, c) * centered) / jitterOverscan;
 
     vec2 outUv = centered + 0.5 + vec2(jx, jy);
 
@@ -1389,7 +1639,8 @@ void main() {
     // so the diffusion radius is identical in viewfinder, 1080p and 4K exports.
     // Kernel weights sum to exactly 1.0 (0.16 + 4x0.09 + 4x0.07 + 4x0.05): zero
     // brightness gain, zero channel skew; strict mix blend, never additive.
-    // Two rings prevent ghosting on sharp edges at max softness (9 virtual px).
+    // Sparse two-ring taps approximate radial diffusion (some edge ghosting can
+    // appear on hard high-contrast edges at max 9 virtual px softness).
     // Runs BEFORE chromatic aberration so fringes are never smeared, and
     // uLensSoftness <= 0.001 is a bit-exact no-op (zero extra taps).
     vec3 col = sampleCam(uv);

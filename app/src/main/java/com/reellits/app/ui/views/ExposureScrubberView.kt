@@ -43,6 +43,8 @@ class ExposureScrubberView @JvmOverloads constructor(
     private var positions = FloatArray(0)      // cumulative px, same length as stops
     private var useLog = true
     private var hasAutoDetent = false
+    private var autoHandoffValue: Long = 0L
+    private var startedInAuto = false
     private var amberIdx = -1
     private var defaultIdx = 0
     private var shortFor: (Long) -> String = { it.toString() }
@@ -148,6 +150,11 @@ class ExposureScrubberView @JvmOverloads constructor(
         amberIdx = amber?.let { a -> stops.indexOfFirst { it == a } } ?: -1
         rebuildPositions()
         invalidate()
+    }
+
+    /** Live metered value to jump to when scrubbing right off the far-left A detent. */
+    fun setAutoHandoffValue(value: Long) {
+        autoHandoffValue = value
     }
 
     /** Move the needle to the nearest stop of [value] without notifying. */
@@ -311,13 +318,31 @@ class ExposureScrubberView @JvmOverloads constructor(
                 isDragging = true
                 dragStartX = event.x
                 dragStartScroll = scrollPos
+                startedInAuto = hasAutoDetent && stops.size > 1 && scrollPos <= positions[0] + autoGapPx * 0.45f
                 animate().alpha(1f).setDuration(90L).start()
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
                 if (isDragging && stops.isNotEmpty()) {
                     val max = positions.last()
-                    scrollPos = (dragStartScroll + (dragStartX - event.x)).coerceIn(0f, max)
+                    val candidate = (dragStartScroll + (dragStartX - event.x)).coerceIn(0f, max)
+                    if (startedInAuto && hasAutoDetent && stops.size > 1 && candidate > positions[0] + autoGapPx * 0.45f) {
+                        startedInAuto = false
+                        val handoffIdx = if (autoHandoffValue > 0L) {
+                            nearestIndexFromPos(posForValue(autoHandoffValue)).coerceAtLeast(1)
+                        } else {
+                            1
+                        }
+                        scrollPos = positions[handoffIdx]
+                        dragStartScroll = scrollPos
+                        dragStartX = event.x
+                        lastHapticIdx = handoffIdx
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onValueScrub?.invoke(stops[handoffIdx], handoffIdx)
+                        invalidate()
+                        return true
+                    }
+                    scrollPos = candidate
                     applyDragValue()
                     invalidate()
                 }

@@ -83,7 +83,9 @@ class CinemaCameraController(
     @Volatile private var semiAutoIso: Int = 100
     @Volatile private var semiAutoExposureNs: Long = 1_000_000_000L / 48L
     @Volatile private var lastSceneLuma: Float = -1f
-    private var aeFrameCounter: Int = 0
+    @Volatile private var sceneLumaSeq: Long = 0L
+    private var lastConsumedSceneLumaSeq: Long = 0L
+    @Volatile private var aeFrameCounter: Int = 0
 
     private var logicalCameraId: String = "0"
     private var evStepSize: Float = 1f / 3f
@@ -150,6 +152,7 @@ class CinemaCameraController(
     fun updateSceneLuma(luma: Float) {
         if (luma.isFinite()) {
             lastSceneLuma = luma.coerceIn(0f, 1f)
+            sceneLumaSeq++
         }
     }
 
@@ -236,7 +239,9 @@ class CinemaCameraController(
         // updateFormatPill()/updateScrubberReadout() run inside the same click
         // and must observe the new fps (plus 180-degree resnap) right away.
         var recreateSessionNeeded = false
-        configRef.updateAndGet { prev ->
+        var prevSnap: Config? = null
+        val nextSnap = configRef.updateAndGet { prev ->
+            prevSnap = prev
             var next = transform(prev)
             val lens = lenses.getOrNull(activeLensIndex)
             if (lens != null && next.targetFps !in lens.supportedFps) {
@@ -244,24 +249,29 @@ class CinemaCameraController(
                 next = next.copy(targetFps = fallback)
             }
             next = resnapShutter180(prev, next)
+            recreateSessionNeeded = prev.use4k != next.use4k
+            next
+        }
+        val prev = prevSnap
+        if (prev != null) {
             val prevManualIso = prev.manualIso != null
             val prevManualSs = prev.manualShutterNs != null || prev.shutter180Lock
-            val nextManualIso = next.manualIso != null
-            val nextManualSs = next.manualShutterNs != null || next.shutter180Lock
+            val nextManualIso = nextSnap.manualIso != null
+            val nextManualSs = nextSnap.manualShutterNs != null || nextSnap.shutter180Lock
             if (!nextManualIso && nextManualSs && (prevManualIso || !prevManualSs)) {
                 // Entering Shutter Priority (S): start floating ISO from current live value.
                 semiAutoIso = lastReportedIso.coerceIn(isoRange.lower, isoRange.upper)
                 aeFrameCounter = 0
+                lastConsumedSceneLumaSeq = sceneLumaSeq
             }
             if (nextManualIso && !nextManualSs && (!prevManualIso || prevManualSs)) {
                 // Entering ISO Priority: start floating shutter from current live value.
-                val frameDur = 1_000_000_000L / next.targetFps.coerceIn(24, 60)
+                val frameDur = 1_000_000_000L / nextSnap.targetFps.coerceIn(24, 60)
                 semiAutoExposureNs = lastReportedShutterNs
                     .coerceIn(exposureRange.lower, minOf(exposureRange.upper, frameDur - 1L))
                 aeFrameCounter = 0
+                lastConsumedSceneLumaSeq = sceneLumaSeq
             }
-            recreateSessionNeeded = prev.use4k != next.use4k
-            next
         }
         handler?.post {
             if (recreateSessionNeeded) {
@@ -625,12 +635,17 @@ class CinemaCameraController(
 
     /**
      * Lightweight software AE feedback loop for semi-auto modes (Shutter Priority
-     * and ISO Priority). Throttled every ~3 frames to avoid hunting/oscillation.
+     * and ISO Priority). Acts only on fresh raw metering samples with a 3-frame
+     * cooldown so Camera2 pipeline latency cannot cause hunting/oscillation.
      */
     private fun runSemiAutoAeStep(cfg: Config, hasManualIso: Boolean, hasManualSs: Boolean) {
-        if (++aeFrameCounter % 3 != 0) return
+        aeFrameCounter++
+        val seq = sceneLumaSeq
+        if (seq == lastConsumedSceneLumaSeq || aeFrameCounter < 3) return
         val sceneLuma = lastSceneLuma
         if (sceneLuma < 0f) return
+        lastConsumedSceneLumaSeq = seq
+        aeFrameCounter = 0
 
         val evStops = cfg.evCompSteps * evStepSize
         // Base target ~0.44 Rec.709 encoded (~18% middle gray); shift by EV in gamma space.
@@ -639,13 +654,13 @@ class CinemaCameraController(
         if (abs(delta) < 0.035) return
 
         val rawLinearRatio = (targetLuma / sceneLuma.coerceAtLeast(0.02f).toDouble()).pow(2.2)
-        val dampedRatio = rawLinearRatio.pow(0.45).coerceIn(0.85, 1.18)
+        val dampedRatio = rawLinearRatio.pow(0.28).coerceIn(0.85, 1.18)
 
         if (!hasManualIso && hasManualSs) {
             // Shutter Priority (S): float ISO within hardware sensitivity range.
             val nextIso = (semiAutoIso * dampedRatio).roundToInt()
                 .coerceIn(isoRange.lower, isoRange.upper)
-            if (abs(nextIso - semiAutoIso) >= 2) {
+            if (abs(nextIso - semiAutoIso) >= 1) {
                 semiAutoIso = nextIso
                 updateRepeatingRequest()
             }

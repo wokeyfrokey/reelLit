@@ -244,19 +244,12 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onHistogramSample = { l, r, g, bl ->
-                var weighted = 0L
-                var total = 0L
-                for (bin in l.indices) {
-                    val count = l[bin].toLong()
-                    weighted += bin.toLong() * count
-                    total += count
-                }
-                if (total > 0L) {
-                    cameraController.updateSceneLuma(weighted.toFloat() / (total.toFloat() * 255f))
-                }
                 if (histogramEnabled) {
                     b.liveHistogram.updateBins(l, r, g, bl)
                 }
+            },
+            onRawSceneLuma = { luma ->
+                cameraController.updateSceneLuma(luma)
             }
         )
 
@@ -278,6 +271,11 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     lastLiveIso = iso
                     lastLiveShutterNs = shutterNs
+                    when (scrubberMode) {
+                        ScrubberMode.ISO -> b.exposureScrubber.setAutoHandoffValue(iso.toLong())
+                        ScrubberMode.SS -> b.exposureScrubber.setAutoHandoffValue(shutterDenom(shutterNs))
+                        ScrubberMode.EV -> Unit
+                    }
                     renderer.setTargetFps(actualFps)
                     updateFormatPill(actualFps)
                     updateScrubberReadout()
@@ -749,6 +747,7 @@ class MainActivity : AppCompatActivity() {
                     .filter { it in isoRange.lower..isoRange.upper }
                     .ifEmpty { listOf(100, 200, 400) }
                 val curIso = cfg.manualIso?.toLong() ?: ExposureScrubberView.AUTO_STOP_VALUE
+                b.exposureScrubber.setAutoHandoffValue(lastLiveIso.toLong())
                 b.exposureScrubber.setStops(
                     values = table.map { it.toLong() }.toLongArray(),
                     logSpaced = true,
@@ -774,6 +773,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     shutterDenom(currentShutterNs(cfg))
                 }
+                b.exposureScrubber.setAutoHandoffValue(shutterDenom(lastLiveShutterNs))
                 b.exposureScrubber.setStops(
                     values = table.toLongArray(),
                     logSpaced = true,
@@ -794,7 +794,7 @@ class MainActivity : AppCompatActivity() {
             ?: if (cfg.shutter180Lock) 1_000_000_000L / (2L * cfg.targetFps) else lastLiveShutterNs
 
     private fun shutterDenom(expNs: Long): Long =
-        (1_000_000_000L / expNs.coerceAtLeast(1L)).coerceAtLeast(1L)
+        kotlin.math.round(1_000_000_000.0 / expNs.coerceAtLeast(1L)).toLong().coerceAtLeast(1L)
 
     private fun evTickLabel(steps: Long, step: Float): String {
         val v = steps * step
@@ -813,6 +813,7 @@ class MainActivity : AppCompatActivity() {
         val isoManual = cfg.manualIso != null
         val ssManual = cfg.manualShutterNs != null || cfg.shutter180Lock
         val evActive = !fullManual
+        renderer.setRawMeteringEnabled(isoManual xor ssManual)
 
         if (autoPillManual != !fullAuto) {
             autoPillManual = !fullAuto
