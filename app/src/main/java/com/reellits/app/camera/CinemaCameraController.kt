@@ -19,6 +19,7 @@ import android.util.Range
 import android.util.Size
 import android.view.Surface
 import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import java.util.concurrent.atomic.AtomicReference
 
@@ -75,8 +76,14 @@ class CinemaCameraController(
     private var config: Config
         get() = configRef.get()
         private set(value) { configRef.set(value) }
-    private var lastReportedIso: Int = 100
-    private var lastReportedShutterNs: Long = 1_000_000_000L / 48L
+    @Volatile private var lastReportedIso: Int = 100
+    @Volatile private var lastReportedShutterNs: Long = 1_000_000_000L / 48L
+    @Volatile private var lastAutoIso: Int = 100
+    @Volatile private var lastAutoExposureNs: Long = 1_000_000_000L / 48L
+    @Volatile private var semiAutoIso: Int = 100
+    @Volatile private var semiAutoExposureNs: Long = 1_000_000_000L / 48L
+    @Volatile private var lastSceneLuma: Float = -1f
+    private var aeFrameCounter: Int = 0
 
     private var logicalCameraId: String = "0"
     private var evStepSize: Float = 1f / 3f
@@ -136,8 +143,15 @@ class CinemaCameraController(
      * while CONTROL_AE_MODE_ON). Manual entry seeds the untouched parameter
      * from these so AUTO -> ISO/SS handoff is bumpless (no exposure flash).
      */
-    fun cachedAutoIso(): Int = lastReportedIso
-    fun cachedAutoExposureNs(): Long = lastReportedShutterNs
+    fun cachedAutoIso(): Int = lastAutoIso
+    fun cachedAutoExposureNs(): Long = lastAutoExposureNs
+
+    /** Feeds normalized Rec.709 scene luminance [0, 1] for semi-auto software AE. */
+    fun updateSceneLuma(luma: Float) {
+        if (luma.isFinite()) {
+            lastSceneLuma = luma.coerceIn(0f, 1f)
+        }
+    }
 
     fun start(texture: SurfaceTexture, initialConfig: Config = config) {
         stop()
@@ -230,6 +244,22 @@ class CinemaCameraController(
                 next = next.copy(targetFps = fallback)
             }
             next = resnapShutter180(prev, next)
+            val prevManualIso = prev.manualIso != null
+            val prevManualSs = prev.manualShutterNs != null || prev.shutter180Lock
+            val nextManualIso = next.manualIso != null
+            val nextManualSs = next.manualShutterNs != null || next.shutter180Lock
+            if (!nextManualIso && nextManualSs && (prevManualIso || !prevManualSs)) {
+                // Entering Shutter Priority (S): start floating ISO from current live value.
+                semiAutoIso = lastReportedIso.coerceIn(isoRange.lower, isoRange.upper)
+                aeFrameCounter = 0
+            }
+            if (nextManualIso && !nextManualSs && (!prevManualIso || prevManualSs)) {
+                // Entering ISO Priority: start floating shutter from current live value.
+                val frameDur = 1_000_000_000L / next.targetFps.coerceIn(24, 60)
+                semiAutoExposureNs = lastReportedShutterNs
+                    .coerceIn(exposureRange.lower, minOf(exposureRange.upper, frameDur - 1L))
+                aeFrameCounter = 0
+            }
             recreateSessionNeeded = prev.use4k != next.use4k
             next
         }
@@ -524,21 +554,29 @@ class CinemaCameraController(
         val fps = config.targetFps.coerceIn(24, 60)
         builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
 
-            val frameDurationNs = 1_000_000_000L / fps
-            val lockShutterNs = 1_000_000_000L / (2L * fps)
+        val frameDurationNs = 1_000_000_000L / fps
+        val lockShutterNs = 1_000_000_000L / (2L * fps)
+        val hasManualIso = config.manualIso != null
+        val hasManualSs = config.manualShutterNs != null || config.shutter180Lock
 
-            if (config.shutter180Lock || config.manualIso != null || config.manualShutterNs != null) {
-                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                // Exposure can never exceed the frame duration or the HAL
-                // rejects/drops the request silently (fps collapse).
-                val expNs = (config.manualShutterNs ?: lockShutterNs)
-                    .coerceIn(exposureRange.lower, minOf(exposureRange.upper, frameDurationNs - 1L))
-            val iso = (config.manualIso ?: lastReportedIso)
+        if (hasManualIso || hasManualSs) {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            // Exposure can never exceed the frame duration or the HAL
+            // rejects/drops the request silently (fps collapse).
+            val targetExpNs = when {
+                config.manualShutterNs != null -> config.manualShutterNs!!
+                config.shutter180Lock -> lockShutterNs
+                else -> semiAutoExposureNs // ISO Priority: software AE floats shutter
+            }
+            val expNs = targetExpNs
+                .coerceIn(exposureRange.lower, minOf(exposureRange.upper, frameDurationNs - 1L))
+            val iso = (config.manualIso ?: semiAutoIso) // Shutter Priority: software AE floats ISO
                 .coerceIn(isoRange.lower, isoRange.upper)
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
             builder.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs)
             builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
         } else {
+            // Full Auto (P): native hardware AE + exposure compensation.
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, config.evCompSteps)
         }
@@ -565,9 +603,62 @@ class CinemaCameraController(
             val shutter = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: lastReportedShutterNs
             lastReportedIso = iso
             lastReportedShutterNs = shutter
+
+            val cfg = config
+            val hasManualIso = cfg.manualIso != null
+            val hasManualSs = cfg.manualShutterNs != null || cfg.shutter180Lock
+            if (!hasManualIso && !hasManualSs) {
+                lastAutoIso = iso
+                lastAutoExposureNs = shutter
+                semiAutoIso = iso
+                semiAutoExposureNs = shutter
+            } else if (!aeAfLocked && (hasManualIso xor hasManualSs)) {
+                runSemiAutoAeStep(cfg, hasManualIso, hasManualSs)
+            }
+
             if (now - lastEmitMs >= 120L) {
                 lastEmitMs = now
-                listener.onTelemetry(iso, shutter, config.targetFps)
+                listener.onTelemetry(iso, shutter, cfg.targetFps)
+            }
+        }
+    }
+
+    /**
+     * Lightweight software AE feedback loop for semi-auto modes (Shutter Priority
+     * and ISO Priority). Throttled every ~3 frames to avoid hunting/oscillation.
+     */
+    private fun runSemiAutoAeStep(cfg: Config, hasManualIso: Boolean, hasManualSs: Boolean) {
+        if (++aeFrameCounter % 3 != 0) return
+        val sceneLuma = lastSceneLuma
+        if (sceneLuma < 0f) return
+
+        val evStops = cfg.evCompSteps * evStepSize
+        // Base target ~0.44 Rec.709 encoded (~18% middle gray); shift by EV in gamma space.
+        val targetLuma = (0.44 * 2.0.pow(evStops / 2.2)).coerceIn(0.08, 0.90)
+        val delta = targetLuma - sceneLuma.toDouble()
+        if (abs(delta) < 0.035) return
+
+        val rawLinearRatio = (targetLuma / sceneLuma.coerceAtLeast(0.02f).toDouble()).pow(2.2)
+        val dampedRatio = rawLinearRatio.pow(0.45).coerceIn(0.85, 1.18)
+
+        if (!hasManualIso && hasManualSs) {
+            // Shutter Priority (S): float ISO within hardware sensitivity range.
+            val nextIso = (semiAutoIso * dampedRatio).roundToInt()
+                .coerceIn(isoRange.lower, isoRange.upper)
+            if (abs(nextIso - semiAutoIso) >= 2) {
+                semiAutoIso = nextIso
+                updateRepeatingRequest()
+            }
+        } else if (hasManualIso && !hasManualSs) {
+            // ISO Priority: float shutter within [minExposureNs, frameDurationNs - 1].
+            val fps = cfg.targetFps.coerceIn(24, 60)
+            val maxExp = minOf(exposureRange.upper, (1_000_000_000L / fps) - 1L)
+            val nextExp = (semiAutoExposureNs * dampedRatio).toLong()
+                .coerceIn(exposureRange.lower, maxExp)
+            val threshold = maxOf(50_000L, semiAutoExposureNs / 50L)
+            if (abs(nextExp - semiAutoExposureNs) >= threshold) {
+                semiAutoExposureNs = nextExp
+                updateRepeatingRequest()
             }
         }
     }
