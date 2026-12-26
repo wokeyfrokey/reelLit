@@ -51,8 +51,8 @@ class CinemaRenderer(
     private var viewfinderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
-    private var viewfinderWidth = 1080
-    private var viewfinderHeight = 1920
+    @Volatile private var viewfinderWidth = 1080
+    @Volatile private var viewfinderHeight = 1920
     private var encoderWidth = 1920
     private var encoderHeight = 1080
 
@@ -314,6 +314,9 @@ class CinemaRenderer(
 
     fun setParams(params: CinemaLookParams) {
         val prev = paramsRef.getAndSet(params)
+        if (prev.reelCadence != params.reelCadence) {
+            lastTexUpdateNs = 0L
+        }
         if (prev.lumaCurve !== params.lumaCurve ||
             prev.redCurve !== params.redCurve ||
             prev.greenCurve !== params.greenCurve ||
@@ -796,16 +799,12 @@ class CinemaRenderer(
         // taps 2x farther apart than the 1080p preview.
         GLES30.glUniform2f(uTexelSize, VIRTUAL_TEXEL_X, VIRTUAL_TEXEL_Y)
         val orientDeg = if (isEncoderPass) encoderOrientationDeg else deviceOrientationDeg
-        val isLandscape = orientDeg == 90 || orientDeg == 270
-        val encoderRot = if (!isEncoderPass) {
-            0
-        } else {
-            when (orientDeg) {
-                270 -> 1 // Standard landscape (phone top left)
-                180 -> 2 // Upside-down portrait
-                90 -> 3  // Reverse landscape (phone top right)
-                else -> 0
-            }
+        val isLandscape = width > height
+        val surfaceRot = when (orientDeg) {
+            270 -> 1 // ROTATION_90 (phone top left, standard landscape)
+            180 -> 2 // ROTATION_180 (upside-down)
+            90 -> 3  // ROTATION_270 (phone top right, reverse landscape)
+            else -> 0
         }
         val surfaceAspect = width.toFloat() / height.toFloat()
         val scaleX: Float
@@ -816,26 +815,24 @@ class CinemaRenderer(
             scaleX = 1f
             scaleY = 1f
         } else {
-            val streamAspect = 9f / 16f
+            val streamAspect = if (isLandscape) 16f / 9f else 9f / 16f
             if (surfaceAspect < streamAspect) {
-                // Viewfinder is taller/narrower than 9:16 (e.g. S24 Ultra 19.5:9) -> crop left/right
                 scaleX = surfaceAspect / streamAspect
                 scaleY = 1f
             } else {
-                // Surface is wider than 9:16 -> crop top/bottom
                 scaleX = 1f
                 scaleY = streamAspect / surfaceAspect
             }
         }
-        val effectiveGate = when {
-            params.aspectGate == com.reellits.app.core.AspectGate.FULL_16_9 -> 0f
-            !isEncoderPass && isLandscape -> 1f / params.aspectGate.ratio
-            else -> params.aspectGate.ratio
+        val effectiveGate = if (params.aspectGate == com.reellits.app.core.AspectGate.FULL_16_9) {
+            0f
+        } else {
+            params.aspectGate.ratio
         }
         GLES30.glUniform1f(uSurfaceAspect, surfaceAspect)
         GLES30.glUniform1f(uAspectGate, effectiveGate)
         GLES30.glUniform2f(uContentScale, scaleX, scaleY)
-        GLES30.glUniform1i(uEncoderRot, encoderRot)
+        GLES30.glUniform1i(uEncoderRot, surfaceRot)
         // Half-texel corrected LUT lookup needs the live cube size.
         GLES30.glUniform1f(uLutSize, activeLutSize.toFloat())
         // Vignette oval is anchored to the recorded frame aspect, identical on
@@ -1239,6 +1236,7 @@ class CinemaRenderer(
                 put(lut.data)
                 position(0)
             }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId)
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
         GLES30.glTexImage3D(
@@ -1259,6 +1257,7 @@ class CinemaRenderer(
             curveBytes.put((curveFloats[i].coerceIn(0f, 1f) * 255f).toInt().toByte())
         }
         curveBytes.position(0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, curveTextureId)
         GLES30.glTexImage2D(
             GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, 256, 1, 0,

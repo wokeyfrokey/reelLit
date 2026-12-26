@@ -3,13 +3,16 @@ package com.reellits.app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -20,6 +23,7 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -124,45 +128,75 @@ class MainActivity : AppCompatActivity() {
     private var lastTapUpMs = 0L
 
     // Physical device orientation (0=portrait, 90=rev-landscape, 180, 270=landscape).
-    // Locked during active recording so a clip never flips orientation mid-take.
+    // Driven by Display.getRotation() + onConfigurationChanged (no Activity restart).
     private var deviceOrientationDeg = 0
-    private val orientationListener by lazy {
-        object : android.view.OrientationEventListener(this) {
-            override fun onOrientationChanged(angle: Int) {
-                if (angle == ORIENTATION_UNKNOWN || isRecording) return
-                val snapped = when (deviceOrientationDeg) {
-                    0 -> when {
-                        angle in 65..115 -> 90
-                        angle in 155..205 -> 180
-                        angle in 245..295 -> 270
-                        else -> 0
-                    }
-                    90 -> when {
-                        angle >= 335 || angle <= 25 -> 0
-                        angle in 155..205 -> 180
-                        angle in 245..295 -> 270
-                        else -> 90
-                    }
-                    180 -> when {
-                        angle >= 335 || angle <= 25 -> 0
-                        angle in 65..115 -> 90
-                        angle in 245..295 -> 270
-                        else -> 180
-                    }
-                    else -> when { // 270
-                        angle >= 335 || angle <= 25 -> 0
-                        angle in 65..115 -> 90
-                        angle in 155..205 -> 180
-                        else -> 270
-                    }
-                }
-                if (snapped != deviceOrientationDeg) {
-                    deviceOrientationDeg = snapped
-                    renderer.setDeviceOrientation(snapped)
-                    applyHudOrientation(snapped)
-                }
-            }
+    private val portraitConstraints = ConstraintSet()
+    private var portraitConstraintsCaptured = false
+
+    @Suppress("DEPRECATION")
+    private fun currentDisplayRotationDeg(): Int {
+        val rot = if (Build.VERSION.SDK_INT >= 30) {
+            display?.rotation ?: Surface.ROTATION_0
+        } else {
+            windowManager.defaultDisplay.rotation
         }
+        return when (rot) {
+            Surface.ROTATION_90 -> 270
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 90
+            else -> 0
+        }
+    }
+
+    private fun syncDisplayOrientation() {
+        val deg = currentDisplayRotationDeg()
+        deviceOrientationDeg = deg
+        renderer.setDeviceOrientation(deg)
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        applyOrientationLayout(isLandscape)
+    }
+
+    private fun applyOrientationLayout(isLandscape: Boolean) {
+        if (!portraitConstraintsCaptured) return
+        if (isLandscape) {
+            val cs = ConstraintSet().apply { clone(portraitConstraints) }
+            // Right rail: bottomDeck docked vertically on the right edge (248dp wide)
+            cs.clear(R.id.bottomDeck, ConstraintSet.START)
+            cs.connect(R.id.bottomDeck, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP)
+            cs.connect(R.id.bottomDeck, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM)
+            cs.connect(R.id.bottomDeck, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END)
+            cs.constrainWidth(R.id.bottomDeck, dp(248))
+            cs.constrainHeight(R.id.bottomDeck, ConstraintSet.MATCH_CONSTRAINT)
+
+            // Top bar spans left of the right rail
+            cs.connect(R.id.topTelemetryBar, ConstraintSet.END, R.id.bottomDeck, ConstraintSet.START)
+
+            // Lens capsule + scrubber stack sit cleanly below the 16:9 viewport on the left
+            cs.connect(R.id.lensCapsule, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM, dp(6))
+            cs.connect(R.id.lensCapsule, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+            cs.connect(R.id.lensCapsule, ConstraintSet.END, R.id.bottomDeck, ConstraintSet.START)
+
+            cs.connect(R.id.scrubberStack, ConstraintSet.BOTTOM, R.id.lensCapsule, ConstraintSet.TOP, dp(4))
+            cs.connect(R.id.scrubberStack, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+            cs.connect(R.id.scrubberStack, ConstraintSet.END, R.id.bottomDeck, ConstraintSet.START)
+
+            // 16:9 flex viewport between top bar and scrubber, left of right rail
+            cs.connect(R.id.viewfinderContainer, ConstraintSet.TOP, R.id.topTelemetryBar, ConstraintSet.BOTTOM, dp(6))
+            cs.connect(R.id.viewfinderContainer, ConstraintSet.BOTTOM, R.id.scrubberStack, ConstraintSet.TOP, dp(6))
+            cs.connect(R.id.viewfinderContainer, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+            cs.connect(R.id.viewfinderContainer, ConstraintSet.END, R.id.bottomDeck, ConstraintSet.START)
+
+            cs.connect(R.id.formatPopover, ConstraintSet.END, R.id.bottomDeck, ConstraintSet.START)
+            cs.connect(R.id.overflowDrawer, ConstraintSet.END, R.id.bottomDeck, ConstraintSet.START)
+            cs.applyTo(b.rootContainer)
+        } else {
+            portraitConstraints.applyTo(b.rootContainer)
+        }
+
+        // Update viewfinderSurface aspect ratio inside viewfinderContainer (16:9 landscape / 9:16 upright)
+        val vfCs = ConstraintSet().apply { clone(b.viewfinderContainer) }
+        vfCs.setDimensionRatio(R.id.viewfinderSurface, if (isLandscape) "16:9" else "9:16")
+        vfCs.applyTo(b.viewfinderContainer)
     }
 
     private val permissionLauncher = registerForActivityResult(
@@ -336,9 +370,19 @@ class MainActivity : AppCompatActivity() {
         setupViewfinderGestures()
         setupBottomDeck()
         setupBackNavigation()
+        portraitConstraints.clone(b.rootContainer)
+        portraitConstraintsCaptured = true
+        syncDisplayOrientation()
         checkForUpdates()
         ensurePermissionsAndStart()
         handleIncomingPresetIntent(intent)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!isRecording) {
+            syncDisplayOrientation()
+        }
     }
 
     override fun onResume() {
@@ -363,11 +407,12 @@ class MainActivity : AppCompatActivity() {
         if (!viewfinderAttached && b.viewfinderSurface.holder.surface.isValid) {
             attachPipelineIfReady()
         }
-        orientationListener.enable()
+        if (!isRecording) {
+            syncDisplayOrientation()
+        }
     }
 
     override fun onPause() {
-        orientationListener.disable()
         resumed = false
         pendingSurfaceTexture = null
         // Never keep the Camera2 HAL or the EGL viewfinder thread alive in
@@ -1044,6 +1089,8 @@ class MainActivity : AppCompatActivity() {
                 createNewPresetAndEdit()
             }
         )
+        b.presetRecycler.setHasFixedSize(true)
+        b.presetRecycler.itemAnimator = null
         b.presetRecycler.layoutManager = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
         b.presetRecycler.adapter = presetAdapter
         presetAdapter.submit(presets, activePreset.id)
@@ -1689,29 +1736,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             b.lensCapsule.addView(tv)
-        }
-    }
-
-    private fun applyHudOrientation(deg: Int) {
-        val targetRot = when (deg) {
-            270 -> 90f
-            90 -> -90f
-            180 -> 180f
-            else -> 0f
-        }
-        val views = listOf(
-            b.btnOverflow,
-            b.btnUpdateBadge,
-            b.btnDockLut,
-            b.btnDockEdit,
-            b.afLockBadge,
-            b.recTimer
-        )
-        views.forEach { v ->
-            v.animate().rotation(targetRot).setDuration(180L).start()
-        }
-        for (i in 0 until b.lensCapsule.childCount) {
-            b.lensCapsule.getChildAt(i).animate().rotation(targetRot).setDuration(180L).start()
         }
     }
 
