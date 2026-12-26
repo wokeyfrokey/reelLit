@@ -123,6 +123,48 @@ class MainActivity : AppCompatActivity() {
     private var splitX = 0.5f
     private var lastTapUpMs = 0L
 
+    // Physical device orientation (0=portrait, 90=rev-landscape, 180, 270=landscape).
+    // Locked during active recording so a clip never flips orientation mid-take.
+    private var deviceOrientationDeg = 0
+    private val orientationListener by lazy {
+        object : android.view.OrientationEventListener(this) {
+            override fun onOrientationChanged(angle: Int) {
+                if (angle == ORIENTATION_UNKNOWN || isRecording) return
+                val snapped = when (deviceOrientationDeg) {
+                    0 -> when {
+                        angle in 65..115 -> 90
+                        angle in 155..205 -> 180
+                        angle in 245..295 -> 270
+                        else -> 0
+                    }
+                    90 -> when {
+                        angle >= 335 || angle <= 25 -> 0
+                        angle in 155..205 -> 180
+                        angle in 245..295 -> 270
+                        else -> 90
+                    }
+                    180 -> when {
+                        angle >= 335 || angle <= 25 -> 0
+                        angle in 65..115 -> 90
+                        angle in 245..295 -> 270
+                        else -> 180
+                    }
+                    else -> when { // 270
+                        angle >= 335 || angle <= 25 -> 0
+                        angle in 65..115 -> 90
+                        angle in 155..205 -> 180
+                        else -> 270
+                    }
+                }
+                if (snapped != deviceOrientationDeg) {
+                    deviceOrientationDeg = snapped
+                    renderer.setDeviceOrientation(snapped)
+                    applyHudOrientation(snapped)
+                }
+            }
+        }
+    }
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
@@ -321,9 +363,11 @@ class MainActivity : AppCompatActivity() {
         if (!viewfinderAttached && b.viewfinderSurface.holder.surface.isValid) {
             attachPipelineIfReady()
         }
+        orientationListener.enable()
     }
 
     override fun onPause() {
+        orientationListener.disable()
         resumed = false
         pendingSurfaceTexture = null
         // Never keep the Camera2 HAL or the EGL viewfinder thread alive in
@@ -1648,16 +1692,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun applyHudOrientation(deg: Int) {
+        val targetRot = when (deg) {
+            270 -> 90f
+            90 -> -90f
+            180 -> 180f
+            else -> 0f
+        }
+        val views = listOf(
+            b.btnOverflow,
+            b.btnUpdateBadge,
+            b.btnDockLut,
+            b.btnDockEdit,
+            b.afLockBadge,
+            b.recTimer
+        )
+        views.forEach { v ->
+            v.animate().rotation(targetRot).setDuration(180L).start()
+        }
+        for (i in 0 until b.lensCapsule.childCount) {
+            b.lensCapsule.getChildAt(i).animate().rotation(targetRot).setDuration(180L).start()
+        }
+    }
+
     private fun startRecording() {
         b.formatPopover.visibility = View.GONE
         b.overflowDrawer.visibility = View.GONE
         val rawSize = cameraController.activeSize()
         val sensorDeg = cameraController.sensorOrientationDeg()
-        val isRotated = sensorDeg == 90 || sensorDeg == 270
-        val recWidth = if (isRotated) minOf(rawSize.width, rawSize.height) else maxOf(rawSize.width, rawSize.height)
-        val recHeight = if (isRotated) maxOf(rawSize.width, rawSize.height) else minOf(rawSize.width, rawSize.height)
+        val isSensorRotated = sensorDeg == 90 || sensorDeg == 270
+        val isLandscape = deviceOrientationDeg == 90 || deviceOrientationDeg == 270
+        val encodePortrait = if (isLandscape) !isSensorRotated else isSensorRotated
+        val recWidth = if (encodePortrait) minOf(rawSize.width, rawSize.height) else maxOf(rawSize.width, rawSize.height)
+        val recHeight = if (encodePortrait) maxOf(rawSize.width, rawSize.height) else minOf(rawSize.width, rawSize.height)
         val fps = cameraController.currentConfig().targetFps
         val hasAudio = audioEnabled && hasPermission(Manifest.permission.RECORD_AUDIO)
+        val orientSnap = deviceOrientationDeg
         val session = recorder.start(
             width = recWidth,
             height = recHeight,
@@ -1671,7 +1741,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         isRecording = true
-        renderer.attachEncoderSurface(session.inputSurface, session.width, session.height)
+        renderer.attachEncoderSurface(session.inputSurface, session.width, session.height, orientSnap)
         styleShutterButton(recording = true)
         b.recTimer.visibility = View.VISIBLE
         val startMs = SystemClock.elapsedRealtime()

@@ -114,6 +114,7 @@ class CinemaRenderer(
     private var uContentScale = -1
     private var uLutSize = -1
     private var uFrameAspect = -1
+    private var uEncoderRot = -1
 
     private var uIntensity = -1
     private var uExposureEv = -1
@@ -212,6 +213,8 @@ class CinemaRenderer(
     private val recordingActive = AtomicBoolean(false)
     @Volatile private var activeFps: Float = 24f
     @Volatile private var activeLutSize: Int = 17
+    @Volatile private var deviceOrientationDeg: Int = 0
+    @Volatile private var encoderOrientationDeg: Int = 0
     private var lastTexUpdateNs: Long = 0L
     private var frameClockSec: Float = 0f
     private var lastEncodedFrameTs: Long = -1L
@@ -265,9 +268,10 @@ class CinemaRenderer(
         glThread = null
     }
 
-    fun attachEncoderSurface(surface: Surface, width: Int, height: Int) {
+    fun attachEncoderSurface(surface: Surface, width: Int, height: Int, orientationDeg: Int = deviceOrientationDeg) {
         encoderWidth = width.coerceAtLeast(1)
         encoderHeight = height.coerceAtLeast(1)
+        encoderOrientationDeg = orientationDeg
         glHandler?.post {
             if (eglDisplay == EGL14.EGL_NO_DISPLAY) return@post
             detachEncoderSurfaceInternal()
@@ -345,6 +349,11 @@ class CinemaRenderer(
         if (rawMeteringEnabled.getAndSet(enabled) != enabled && !enabled) {
             meterPboPrimed = false
         }
+    }
+
+    /** Device physical rotation in degrees (0=portrait, 90=rev-landscape, 180, 270=landscape). */
+    fun setDeviceOrientation(deg: Int) {
+        deviceOrientationDeg = ((deg % 360) + 360) % 360
     }
 
     private fun initEgl(surface: Surface) {
@@ -484,6 +493,7 @@ class CinemaRenderer(
         uContentScale = loc(compositeProgram, "uContentScale")
         uLutSize = loc(compositeProgram, "uLutSize")
         uFrameAspect = loc(compositeProgram, "uFrameAspect")
+        uEncoderRot = loc(compositeProgram, "uEncoderRot")
 
         uIntensity = loc(compositeProgram, "uIntensity")
         uExposureEv = loc(compositeProgram, "uExposureEv")
@@ -585,7 +595,8 @@ class CinemaRenderer(
             timeSec = timeSec,
             showZebra = if (showZebraFlag.get()) 1f else 0f,
             beforeAfter = if (beforeAfterFlag.get()) 1f else 0f,
-            compareSplitX = compareSplitXRef.get()
+            compareSplitX = compareSplitXRef.get(),
+            isEncoderPass = false
         )
 
         // Throttled histogram sampling (~10 fps)
@@ -624,7 +635,8 @@ class CinemaRenderer(
                         timeSec = timeSec,
                         showZebra = 0f,
                         beforeAfter = 0f,
-                        compareSplitX = -1f
+                        compareSplitX = -1f,
+                        isEncoderPass = true
                     )
                     if (firstVideoPtsNs < 0L) {
                         firstVideoPtsNs = frameTs
@@ -751,7 +763,8 @@ class CinemaRenderer(
         timeSec: Float,
         showZebra: Float,
         beforeAfter: Float,
-        compareSplitX: Float
+        compareSplitX: Float,
+        isEncoderPass: Boolean
     ) {
         GLES30.glViewport(0, 0, width, height)
         GLES30.glUseProgram(compositeProgram)
@@ -782,22 +795,47 @@ class CinemaRenderer(
         // Fixed virtual-frame texel basis: 4K encodes must not sample sharpen
         // taps 2x farther apart than the 1080p preview.
         GLES30.glUniform2f(uTexelSize, VIRTUAL_TEXEL_X, VIRTUAL_TEXEL_Y)
+        val orientDeg = if (isEncoderPass) encoderOrientationDeg else deviceOrientationDeg
+        val isLandscape = orientDeg == 90 || orientDeg == 270
+        val encoderRot = if (!isEncoderPass) {
+            0
+        } else {
+            when (orientDeg) {
+                270 -> 1 // Standard landscape (phone top left)
+                180 -> 2 // Upside-down portrait
+                90 -> 3  // Reverse landscape (phone top right)
+                else -> 0
+            }
+        }
         val surfaceAspect = width.toFloat() / height.toFloat()
-        val streamAspect = 9f / 16f
         val scaleX: Float
         val scaleY: Float
-        if (surfaceAspect < streamAspect) {
-            // Viewfinder is taller/narrower than 9:16 (e.g. S24 Ultra 19.5:9) -> crop left/right
-            scaleX = surfaceAspect / streamAspect
+        if (isEncoderPass) {
+            // Encoder surface (1920x1080 landscape or 1080x1920 portrait) matches
+            // the native 16:9 / 9:16 camera stream aspect 1:1.
+            scaleX = 1f
             scaleY = 1f
         } else {
-            // Surface is wider than 9:16 -> crop top/bottom
-            scaleX = 1f
-            scaleY = streamAspect / surfaceAspect
+            val streamAspect = 9f / 16f
+            if (surfaceAspect < streamAspect) {
+                // Viewfinder is taller/narrower than 9:16 (e.g. S24 Ultra 19.5:9) -> crop left/right
+                scaleX = surfaceAspect / streamAspect
+                scaleY = 1f
+            } else {
+                // Surface is wider than 9:16 -> crop top/bottom
+                scaleX = 1f
+                scaleY = streamAspect / surfaceAspect
+            }
+        }
+        val effectiveGate = when {
+            params.aspectGate == com.reellits.app.core.AspectGate.FULL_16_9 -> 0f
+            !isEncoderPass && isLandscape -> 1f / params.aspectGate.ratio
+            else -> params.aspectGate.ratio
         }
         GLES30.glUniform1f(uSurfaceAspect, surfaceAspect)
-        GLES30.glUniform1f(uAspectGate, params.aspectGate.ratio)
+        GLES30.glUniform1f(uAspectGate, effectiveGate)
         GLES30.glUniform2f(uContentScale, scaleX, scaleY)
+        GLES30.glUniform1i(uEncoderRot, encoderRot)
         // Half-texel corrected LUT lookup needs the live cube size.
         GLES30.glUniform1f(uLutSize, activeLutSize.toFloat())
         // Vignette oval is anchored to the recorded frame aspect, identical on
@@ -1412,6 +1450,7 @@ uniform float uAspectGate;
 uniform vec2 uContentScale;
 uniform float uLutSize;
 uniform float uFrameAspect;
+uniform int uEncoderRot;
 
 uniform float uIntensity;
 uniform float uExposureEv;
@@ -1594,12 +1633,21 @@ vec3 applySuper8LightLeak(vec3 color, vec2 uv, float t) {
     return 1.0 - (1.0 - color) * (1.0 - clamp(leak, 0.0, 1.0));
 }
 
+vec2 rotateEncoderUv(vec2 uv, int rot) {
+    if (rot == 1) return vec2(1.0 - uv.y, uv.x);
+    if (rot == 2) return vec2(1.0 - uv.x, 1.0 - uv.y);
+    if (rot == 3) return vec2(uv.y, 1.0 - uv.x);
+    return uv;
+}
+
 void main() {
+    vec2 surfUv = rotateEncoderUv(vUv, uEncoderRot);
+
     // Viewfinder-only Before/After: full bypass, or split wipe left of the handle.
     // The encoder pass always receives uCompareSplitX = -1.0 and uBeforeAfter = 0.0,
     // so overlays are never burned into exported .mp4 frames.
     if (uBeforeAfter > 0.5 || (uCompareSplitX >= 0.0 && vUv.x < uCompareSplitX)) {
-        fragColor = vec4(sampleCam(vUv), 1.0);
+        fragColor = vec4(sampleCam(surfUv), 1.0);
         return;
     }
     // Amber 2px split hairline on the graded side (#FF9F0A)
@@ -1611,7 +1659,7 @@ void main() {
     // 1. UV Transform & Overscan (BEFORE all texture sampling)
     // Stage-0 motion overscan includes rolling shake and 8mm jitter so no motion slider streaks edges.
     float overscan = 1.0 + (uGateWeave + uImperfectionShake + uRollingShake + uFrameOffsetJitter) * 0.015;
-    vec2 uv = (vUv - 0.5) / overscan + 0.5;
+    vec2 uv = (surfUv - 0.5) / overscan + 0.5;
 
     // Gate weave: low-frequency organic X/Y micro-drift <= 0.004 UV
     vec2 weave = vec2(
@@ -1625,8 +1673,8 @@ void main() {
         cos(uTime * 6.1) * 0.5 + sin(uTime * 11.9) * 0.5
     ) * (uImperfectionShake * 0.0055);
 
-    // Rolling shutter wobble driven by vUv.y & uTime
-    float rollX = sin(vUv.y * 18.0 + uTime * 9.5) * uRollingShake * 0.006;
+    // Rolling shutter wobble driven by surfUv.y & uTime
+    float rollX = sin(surfUv.y * 18.0 + uTime * 9.5) * uRollingShake * 0.006;
     uv += weave + shake + vec2(rollX, 0.0);
 
     // Super 8mm discrete per-frame registration jitter & frame-line slip
@@ -1846,7 +1894,7 @@ void main() {
         // phosLit stage 5 emulsion grain: normalized-UV 900-cell grid (identical
         // cell count across viewfinder, 1080p and 4K), midtone bell weight
         // 0.25 + 3*l*(1-l), amplitude 0.42, per-frame seed fract(uTime)*257.
-        vec2 gUv = floor(vUv * (900.0 / gScale));
+        vec2 gUv = floor(surfUv * (900.0 / gScale));
         float gMono = hash12(gUv + fract(uTime) * 257.0) - 0.5;
         float grainLuma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
         float grainWeight = 0.25 + 3.0 * grainLuma * (1.0 - grainLuma);
@@ -1857,7 +1905,7 @@ void main() {
     // a scanned color negative instead of uniform monochrome static.
     if (uColorGrain > 0.001) {
         float cgScale = mix(1.0, 3.2, clamp(uGrainSize, 0.0, 1.0));
-        vec2 dyeCell = floor(vUv * (820.0 / cgScale));
+        vec2 dyeCell = floor(surfUv * (820.0 / cgScale));
         float dyeSeed = fract(uTime) * 257.0;
         float nr = hash12(dyeCell + dyeSeed + vec2(0.0, 0.0)) - 0.5;
         float ng = hash12(dyeCell + dyeSeed + vec2(31.7, 11.3)) - 0.5;
@@ -1876,7 +1924,7 @@ void main() {
             0.5 + 0.62 * sin(leakPhase * 6.28318),
             0.5 + 0.62 * cos(leakPhase * 4.71)
         );
-        vec2 leakD = (vUv - anchor) * vec2(1.12, 1.0);
+        vec2 leakD = (surfUv - anchor) * vec2(1.12, 1.0);
         float leakMask = pow(max(1.0 - length(leakD) / 0.95, 0.0), 2.3);
         float breath = max(0.72 + 0.28 * sin(uTime * 0.55), 0.0);
         col += vec3(0.34, 0.12, 0.03) * leakMask * uLightLeak * 0.85 * breath;
@@ -1891,7 +1939,7 @@ void main() {
     // normalized output UV — the same uv region maps to the same pixels in the
     // viewfinder crop and the encoded frame, so preview and .mp4 match exactly)
     if (uVignette > 0.001) {
-        vec2 vigC = vUv - 0.5;
+        vec2 vigC = surfUv - 0.5;
         float distSq = dot(vigC, vigC);
         col *= clamp(1.0 - distSq * uVignette * 2.4, 0.0, 1.0);
     }
@@ -1901,7 +1949,7 @@ void main() {
     col *= flickerMod;
 
     // Super 8mm Light Leaks (screen blend before frame-line & Aspect Gate masks)
-    col = applySuper8LightLeak(clamp(col, 0.0, 1.0), vUv, uTime);
+    col = applySuper8LightLeak(clamp(col, 0.0, 1.0), surfUv, uTime);
 
     col = clamp(col, 0.0, 1.0);
 

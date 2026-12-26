@@ -7,7 +7,7 @@ import kotlin.math.abs
  * Aspect gate mask rendered identically in both viewfinder and exported MP4.
  */
 enum class AspectGate(val label: String, val ratio: Float) {
-    FULL_16_9("16:9", 16f / 9f),
+    FULL_16_9("Full", 16f / 9f),
     ACADEMY_1_85("1.85", 1.85f),
     SCOPE_2_39("2.39", 2.39f),
     REEL_4_3("4:3", 4f / 3f),
