@@ -6,65 +6,80 @@
     android:layout_height="match_parent"
     android:background="@color/bg_canvas">
 
-    <!-- Unobstructed live GLES3 viewfinder -->
-    <SurfaceView
-        android:id="@+id/viewfinderSurface"
+    <!-- Dedicated flex-like viewport between top bar and bottom controls (zero UI overlap) -->
+    <androidx.constraintlayout.widget.ConstraintLayout
+        android:id="@+id/viewfinderContainer"
         android:layout_width="0dp"
         android:layout_height="0dp"
-        app:layout_constraintBottom_toBottomOf="parent"
+        android:layout_marginTop="6dp"
+        android:layout_marginBottom="6dp"
+        app:layout_constraintBottom_toTopOf="@id/scrubberStack"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent" />
+        app:layout_constraintTop_toBottomOf="@id/topTelemetryBar">
 
-    <!-- Focus / AE reticle (56dp amber square) -->
-    <View
-        android:id="@+id/focusReticle"
-        android:layout_width="56dp"
-        android:layout_height="56dp"
-        android:visibility="gone"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent" />
+        <!-- Unobstructed live GLES3 viewfinder (fit-contain 9:16 inside flex region) -->
+        <SurfaceView
+            android:id="@+id/viewfinderSurface"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintDimensionRatio="9:16"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toTopOf="parent" />
 
-    <!-- [AF·L] Lock Pill shown when AF/AE is locked via long-press -->
-    <TextView
-        android:id="@+id/afLockBadge"
-        style="@style/ReelLits.CapsulePill"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
-        android:background="@drawable/bg_capsule_pill"
-        android:text="AF·L"
-        android:textColor="@color/accent_primary"
-        android:visibility="gone"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/topTelemetryBar" />
+        <!-- Focus / AE reticle (56dp amber square) -->
+        <View
+            android:id="@+id/focusReticle"
+            android:layout_width="56dp"
+            android:layout_height="56dp"
+            android:visibility="gone"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toTopOf="parent" />
 
-    <!-- ORIGINAL pill shown during Before/After bypass -->
-    <TextView
-        android:id="@+id/originalBadge"
-        style="@style/ReelLits.CapsulePill"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
-        android:background="@drawable/bg_capsule_pill"
-        android:text="@string/badge_original"
-        android:textColor="@color/accent_primary"
-        android:visibility="gone"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/afLockBadge" />
+        <!-- [AF·L] Lock Pill shown when AF/AE is locked via long-press -->
+        <TextView
+            android:id="@+id/afLockBadge"
+            style="@style/ReelLits.CapsulePill"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_capsule_pill"
+            android:text="AF·L"
+            android:textColor="@color/accent_primary"
+            android:visibility="gone"
+            app:layout_constraintEnd_toEndOf="@id/viewfinderSurface"
+            app:layout_constraintStart_toStartOf="@id/viewfinderSurface"
+            app:layout_constraintTop_toTopOf="@id/viewfinderSurface" />
 
-    <!-- Live compact RGB + Luma histogram (toggled via ••• overflow drawer) -->
-    <com.reellits.app.ui.views.LiveHistogramView
-        android:id="@+id/liveHistogram"
-        android:layout_width="112dp"
-        android:layout_height="52dp"
-        android:layout_marginStart="12dp"
-        android:layout_marginTop="8dp"
-        android:visibility="gone"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/topTelemetryBar" />
+        <!-- ORIGINAL pill shown during Before/After bypass -->
+        <TextView
+            android:id="@+id/originalBadge"
+            style="@style/ReelLits.CapsulePill"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_capsule_pill"
+            android:text="@string/badge_original"
+            android:textColor="@color/accent_primary"
+            android:visibility="gone"
+            app:layout_constraintEnd_toEndOf="@id/viewfinderSurface"
+            app:layout_constraintStart_toStartOf="@id/viewfinderSurface"
+            app:layout_constraintTop_toBottomOf="@id/afLockBadge" />
+
+        <!-- Live compact RGB + Luma histogram (toggled via settings drawer) -->
+        <com.reellits.app.ui.views.LiveHistogramView
+            android:id="@+id/liveHistogram"
+            android:layout_width="112dp"
+            android:layout_height="52dp"
+            android:layout_marginStart="8dp"
+            android:layout_marginTop="8dp"
+            android:visibility="gone"
+            app:layout_constraintStart_toStartOf="@id/viewfinderSurface"
+            app:layout_constraintTop_toTopOf="@id/viewfinderSurface" />
+
+    </androidx.constraintlayout.widget.ConstraintLayout>
 
     <!-- Ultra-clean 3-zone Top Telemetry Bar -->
     <LinearLayout
@@ -435,7 +450,7 @@
         <com.reellits.app.ui.views.ExposureScrubberView
             android:id="@+id/exposureScrubber"
             android:layout_width="match_parent"
-            android:layout_height="52dp"
+            android:layout_height="44dp"
             android:layout_marginTop="2dp" />
 
         <!-- 4-pill Exposure Strip: AUTO master + explicit EV / ISO / SS.

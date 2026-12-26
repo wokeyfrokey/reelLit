@@ -1793,8 +1793,8 @@ class MainActivity : AppCompatActivity() {
             setStroke(dp(2), AMBER)
             cornerRadius = dp(4).toFloat()
         }
-        b.focusReticle.x = x - size / 2f
-        b.focusReticle.y = y - size / 2f
+        b.focusReticle.x = b.viewfinderSurface.x + x - size / 2f
+        b.focusReticle.y = b.viewfinderSurface.y + y - size / 2f
         b.focusReticle.scaleX = 1.25f
         b.focusReticle.scaleY = 1.25f
         b.focusReticle.alpha = 1f
