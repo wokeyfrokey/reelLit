@@ -2,8 +2,8 @@
 <resources>
     <style name="Theme.ReelLits" parent="Theme.Material3.Dark.NoActionBar">
         <item name="android:windowBackground">@color/bg_canvas</item>
-        <item name="android:statusBarColor">@color/bg_canvas</item>
-        <item name="android:navigationBarColor">@color/bg_canvas</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
         <item name="colorPrimary">@color/accent_primary</item>
         <item name="colorOnPrimary">@color/bg_canvas</item>
@@ -21,7 +21,7 @@
     </style>
 
     <style name="ReelLits.CapsulePill" parent="">
-        <item name="android:minHeight">34dp</item>
+        <item name="android:minHeight">44dp</item>
         <item name="android:paddingStart">10dp</item>
         <item name="android:paddingEnd">10dp</item>
         <item name="android:gravity">center</item>

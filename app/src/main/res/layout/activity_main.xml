@@ -13,6 +13,7 @@
         android:layout_height="0dp"
         android:layout_marginTop="6dp"
         android:layout_marginBottom="6dp"
+        android:clipChildren="false"
         app:layout_constraintBottom_toTopOf="@id/scrubberStack"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
@@ -29,16 +30,16 @@
             app:layout_constraintStart_toStartOf="parent"
             app:layout_constraintTop_toTopOf="parent" />
 
-        <!-- Focus / AE reticle (56dp amber square) -->
-        <View
+        <!-- Focus / AE reticle (88dp bounds = 16dp blur padding around 56dp amber square) -->
+        <com.reellits.app.ui.views.FocusReticleView
             android:id="@+id/focusReticle"
-            android:layout_width="56dp"
-            android:layout_height="56dp"
+            android:layout_width="88dp"
+            android:layout_height="88dp"
             android:visibility="gone"
             app:layout_constraintStart_toStartOf="parent"
             app:layout_constraintTop_toTopOf="parent" />
 
-        <!-- [AF·L] Lock Pill shown when AF/AE is locked via long-press -->
+        <!-- [AF/AE LOCK] Lock Pill shown when AF/AE is locked via long-press -->
         <TextView
             android:id="@+id/afLockBadge"
             style="@style/ReelLits.CapsulePill"
@@ -46,7 +47,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:background="@drawable/bg_capsule_pill"
-            android:text="AF·L"
+            android:text="AF/AE LOCK"
             android:textColor="@color/accent_primary"
             android:visibility="gone"
             app:layout_constraintEnd_toEndOf="@id/viewfinderSurface"
@@ -102,7 +103,7 @@
             android:id="@+id/pillFormat"
             style="@style/ReelLits.CapsulePill"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
+            android:layout_height="44dp"
             android:background="@drawable/bg_capsule_pill"
             android:minWidth="44dp"
             android:text="24 FPS · 1080P" />
@@ -131,7 +132,7 @@
             android:id="@+id/btnOverflow"
             style="@style/ReelLits.CapsulePill"
             android:layout_width="44dp"
-            android:layout_height="34dp"
+            android:layout_height="44dp"
             android:background="@drawable/bg_capsule_pill"
             android:text="⚙"
             android:textSize="15sp" />
@@ -140,7 +141,7 @@
             android:id="@+id/btnUpdateBadge"
             style="@style/ReelLits.CapsulePill"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
+            android:layout_height="44dp"
             android:layout_marginStart="6dp"
             android:background="@drawable/bg_capsule_pill"
             android:text="@string/action_update"
@@ -221,7 +222,7 @@
                 android:id="@+id/btnCloseSettings"
                 style="@style/ReelLits.CapsulePill"
                 android:layout_width="wrap_content"
-                android:layout_height="34dp"
+                android:layout_height="44dp"
                 android:background="@drawable/bg_pill_control"
                 android:text="@string/action_done"
                 android:textColor="@color/accent_primary" />
@@ -257,7 +258,7 @@
                         android:id="@+id/btnSettingsNewPreset"
                         style="@style/ReelLits.CapsulePill"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="44dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_pill_control"
                         android:text="+ New Preset"
@@ -267,7 +268,7 @@
                         android:id="@+id/btnSettingsDuplicatePreset"
                         style="@style/ReelLits.CapsulePill"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="44dp"
                         android:layout_marginStart="6dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_pill_control"
@@ -284,7 +285,7 @@
                         android:id="@+id/btnSettingsImportPreset"
                         style="@style/ReelLits.CapsulePill"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="44dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_pill_control"
                         android:text="Import .phoslit" />
@@ -293,7 +294,7 @@
                         android:id="@+id/btnSettingsExportPreset"
                         style="@style/ReelLits.CapsulePill"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="44dp"
                         android:layout_marginStart="6dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_pill_control"
@@ -304,7 +305,7 @@
                     android:id="@+id/btnSettingsImportLut"
                     style="@style/ReelLits.CapsulePill"
                     android:layout_width="match_parent"
-                    android:layout_height="40dp"
+                    android:layout_height="44dp"
                     android:layout_marginTop="6dp"
                     android:background="@drawable/bg_pill_control"
                     android:text="Import .cube LUT" />
@@ -329,7 +330,7 @@
                         android:id="@+id/drawerZebra"
                         style="@style/ReelLits.CapsulePill"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="44dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_pill_control"
                         android:text="Zebra" />
@@ -338,7 +339,7 @@
                         android:id="@+id/drawerHistogram"
                         style="@style/ReelLits.CapsulePill"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="44dp"
                         android:layout_marginStart="6dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_pill_control"
@@ -355,7 +356,7 @@
                         android:id="@+id/drawerAudio"
                         style="@style/ReelLits.CapsulePill"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="44dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_pill_control"
                         android:text="Audio: ON"
@@ -365,7 +366,7 @@
                         android:id="@+id/drawerCompare"
                         style="@style/ReelLits.CapsulePill"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="44dp"
                         android:layout_marginStart="6dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_pill_control"
@@ -402,7 +403,7 @@
                         android:id="@+id/btnSettingsCheckUpdate"
                         style="@style/ReelLits.CapsulePill"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="44dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_pill_control"
                         android:text="Check for Updates" />
@@ -411,7 +412,7 @@
                         android:id="@+id/btnSettingsInstallUpdate"
                         style="@style/ReelLits.CapsulePill"
                         android:layout_width="0dp"
-                        android:layout_height="40dp"
+                        android:layout_height="44dp"
                         android:layout_marginStart="6dp"
                         android:layout_weight="1"
                         android:background="@drawable/bg_pill_control"
@@ -516,7 +517,7 @@
     <LinearLayout
         android:id="@+id/lensCapsule"
         android:layout_width="wrap_content"
-        android:layout_height="40dp"
+        android:layout_height="44dp"
         android:layout_marginBottom="10dp"
         android:background="@drawable/bg_capsule_pill"
         android:gravity="center"
@@ -636,7 +637,8 @@
                     android:id="@+id/btnUndo"
                     style="@style/ReelLits.CapsulePill"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
+                    android:layout_height="44dp"
+                    android:minWidth="44dp"
                     android:layout_marginStart="6dp"
                     android:text="↺" />
 
@@ -644,7 +646,8 @@
                     android:id="@+id/btnRedo"
                     style="@style/ReelLits.CapsulePill"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
+                    android:layout_height="44dp"
+                    android:minWidth="44dp"
                     android:layout_marginStart="2dp"
                     android:text="↻" />
 
@@ -652,7 +655,8 @@
                     android:id="@+id/btnResetTab"
                     style="@style/ReelLits.CapsulePill"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
+                    android:layout_height="44dp"
+                    android:minWidth="44dp"
                     android:layout_marginStart="2dp"
                     android:text="Reset" />
 
@@ -660,7 +664,8 @@
                     android:id="@+id/btnEditorDone"
                     style="@style/ReelLits.CapsulePill"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
+                    android:layout_height="44dp"
+                    android:minWidth="44dp"
                     android:layout_marginStart="4dp"
                     android:text="@string/action_done"
                     android:textColor="@color/accent_primary" />
@@ -676,7 +681,7 @@
                 <LinearLayout
                     android:id="@+id/editorTabBar"
                     android:layout_width="wrap_content"
-                    android:layout_height="38dp"
+                    android:layout_height="44dp"
                     android:gravity="center_vertical"
                     android:orientation="horizontal" />
             </HorizontalScrollView>

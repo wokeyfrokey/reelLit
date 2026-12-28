@@ -294,27 +294,51 @@ class TemplateStore(context: Context) {
                 ?: o.optString("lightLeakTone", com.reellits.app.core.LightLeakTone.AMBER_BURN.name)
             val leakTone = com.reellits.app.core.LightLeakTone.entries.find { it.name == leakToneName }
                 ?: com.reellits.app.core.LightLeakTone.AMBER_BURN
+            val fromPhosLit = o.optString("app").equals("phosLit", ignoreCase = true) ||
+                (o.has("lutFileName") && !o.has("lutId"))
+            val resolvedLutId = o.optString("lutId", "").ifBlank {
+                val rawFile = if (o.isNull("lutFileName")) "" else o.optString("lutFileName", "")
+                rawFile.removePrefix("builtin:").removeSuffix(".cube").ifBlank { "raw_clean" }
+            }
+            val rawContrast = o.optDouble("contrast", if (fromPhosLit) 1.0 else 0.0).toFloat()
+            val rawSat = o.optDouble("saturation", if (fromPhosLit) 1.0 else 0.0).toFloat()
+            val rawGrainSize = o.optDouble("grainSize", if (fromPhosLit) 1.0 else 0.5).toFloat()
+            val effContrast = if (fromPhosLit) ((rawContrast - 1.0f) / 0.55f).coerceIn(-1f, 1f) else rawContrast
+            val effSat = if (fromPhosLit) (rawSat - 1.0f).coerceIn(-1f, 1f) else rawSat
+            val effGrainSize = if (fromPhosLit) (rawGrainSize / 2.0f).coerceIn(0f, 1f) else rawGrainSize
+
             val hslArr = o.optJSONArray("hslBands")
+            val flatHue = o.optJSONArray("hslHue")
+            val flatSat = o.optJSONArray("hslSat")
+            val flatLum = o.optJSONArray("hslLum")
             val hsl = List(HslBand.entries.size) { i ->
                 val item = hslArr?.optJSONObject(i)
-                if (item == null) HslAdjustment() else HslAdjustment(
-                    hue = item.optDouble("h", 0.0).toFloat(),
-                    saturation = item.optDouble("s", 0.0).toFloat(),
-                    luminance = item.optDouble("l", 0.0).toFloat()
-                )
+                if (item != null) {
+                    HslAdjustment(
+                        hue = item.optDouble("h", 0.0).toFloat(),
+                        saturation = item.optDouble("s", 0.0).toFloat(),
+                        luminance = item.optDouble("l", 0.0).toFloat()
+                    )
+                } else {
+                    HslAdjustment(
+                        hue = flatHue?.optDouble(i, 0.0)?.toFloat() ?: 0f,
+                        saturation = flatSat?.optDouble(i, 0.0)?.toFloat() ?: 0f,
+                        luminance = flatLum?.optDouble(i, 0.0)?.toFloat() ?: 0f
+                    )
+                }
             }
             return CinemaLookParams(
                 id = o.optString("id", "raw_clean"),
                 name = o.optString("name", "Preset"),
                 iconKey = o.optString("iconKey", "cinema"),
                 accentHex = o.optString("accentHex", "#FF9F0A"),
-                lutId = o.optString("lutId", "raw_clean"),
+                lutId = resolvedLutId,
                 intensity = o.optDouble("intensity", 1.0).toFloat(),
                 exposureEv = o.optDouble("exposureEv", 0.0).toFloat(),
                 warmth = o.optDouble("warmth", 0.0).toFloat(),
                 tint = o.optDouble("tint", 0.0).toFloat(),
                 brightness = o.optDouble("brightness", 0.0).toFloat(),
-                contrast = o.optDouble("contrast", 0.0).toFloat(),
+                contrast = effContrast,
                 whites = o.optDouble("whites", 0.0).toFloat(),
                 blacks = o.optDouble("blacks", 0.0).toFloat(),
                 shadows = o.optDouble("shadows", 0.0).toFloat(),
@@ -329,15 +353,15 @@ class TemplateStore(context: Context) {
                 greenCurve = curveFromJson(o.optJSONArray("greenCurve") ?: o.optJSONArray("curveGreen")),
                 blueCurve = curveFromJson(o.optJSONArray("blueCurve") ?: o.optJSONArray("curveBlue")),
                 vibrance = o.optDouble("vibrance", 0.0).toFloat(),
-                saturation = o.optDouble("saturation", 0.0).toFloat(),
+                saturation = effSat,
                 colorDensity = o.optDouble("colorDensity", 0.0).toFloat().coerceIn(0f, 1f),
                 hslBands = hsl,
-                shadowHue = o.optDouble("shadowHue", 0.0).toFloat(),
-                shadowSat = o.optDouble("shadowSat", 0.0).toFloat(),
+                shadowHue = o.optDouble("shadowHue", o.optDouble("splitShadowHue", 0.0)).toFloat(),
+                shadowSat = o.optDouble("shadowSat", o.optDouble("splitShadowSat", 0.0)).toFloat(),
                 midtoneHue = o.optDouble("midtoneHue", 0.0).toFloat(),
                 midtoneSat = o.optDouble("midtoneSat", 0.0).toFloat(),
-                highlightHue = o.optDouble("highlightHue", 0.0).toFloat(),
-                highlightSat = o.optDouble("highlightSat", 0.0).toFloat(),
+                highlightHue = o.optDouble("highlightHue", o.optDouble("splitHighlightHue", 0.0)).toFloat(),
+                highlightSat = o.optDouble("highlightSat", o.optDouble("splitHighlightSat", 0.0)).toFloat(),
                 globalHue = o.optDouble("globalHue", 0.0).toFloat(),
                 globalSat = o.optDouble("globalSat", 0.0).toFloat(),
                 splitBlending = o.optDouble("splitBlending", 0.5).toFloat(),
@@ -352,7 +376,7 @@ class TemplateStore(context: Context) {
                 bloom = o.optDouble("bloom", 0.0).toFloat(),
                 highlightRolloff = o.optDouble("highlightRolloff", 0.0).toFloat().coerceIn(0f, 1f),
                 grain = o.optDouble("grain", 0.0).toFloat(),
-                grainSize = o.optDouble("grainSize", 0.5).toFloat(),
+                grainSize = effGrainSize,
                 grainSoftness = o.optDouble("grainSoftness", 0.0).toFloat().coerceIn(0f, 1f),
                 grainColor = o.optDouble("grainColor", 0.0).toFloat().coerceIn(0f, 1f),
                 colorGrain = o.optDouble("colorGrain", 0.0).toFloat(),
@@ -384,10 +408,18 @@ class TemplateStore(context: Context) {
         private fun curveFromJson(arr: JSONArray?): List<CurvePoint> {
             if (arr == null || arr.length() < 2) return CinemaLookParams.DEFAULT_CURVE
             val list = ArrayList<CurvePoint>(arr.length())
-            for (i in 0 until arr.length()) {
-                val p = arr.optJSONArray(i) ?: continue
-                if (p.length() >= 2) {
-                    list.add(CurvePoint(p.optDouble(0).toFloat(), p.optDouble(1).toFloat()))
+            if (arr.optJSONArray(0) != null) {
+                for (i in 0 until arr.length()) {
+                    val p = arr.optJSONArray(i) ?: continue
+                    if (p.length() >= 2) {
+                        list.add(CurvePoint(p.optDouble(0).toFloat(), p.optDouble(1).toFloat()))
+                    }
+                }
+            } else if (arr.length() >= 4 && arr.length() % 2 == 0) {
+                var i = 0
+                while (i + 1 < arr.length()) {
+                    list.add(CurvePoint(arr.optDouble(i).toFloat(), arr.optDouble(i + 1).toFloat()))
+                    i += 2
                 }
             }
             return if (list.size >= 2) list else CinemaLookParams.DEFAULT_CURVE

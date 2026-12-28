@@ -21,6 +21,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.constraintlayout.widget.ConstraintSet
@@ -274,6 +275,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         b = ActivityMainBinding.inflate(layoutInflater)
         setContentView(b.root)
@@ -358,6 +360,12 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            override fun onAfStateChanged(isFocused: Boolean, isScanning: Boolean) {
+                runOnUiThread {
+                    b.focusReticle.onAfStateChanged(isFocused, isScanning)
+                }
+            }
+
             override fun onError(message: String) {
                 runOnUiThread {
                     Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
@@ -415,6 +423,7 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         resumed = false
         pendingSurfaceTexture = null
+        if (dockState == DockState.PRESET_EDITOR) persistActivePreset()
         // Never keep the Camera2 HAL or the EGL viewfinder thread alive in
         // the background: the system silently disconnects the device there,
         // which is the classic frozen/black preview on return.
@@ -641,7 +650,7 @@ class MainActivity : AppCompatActivity() {
             text = label
             textSize = 11f
             gravity = Gravity.CENTER
-            minHeight = dp(34)
+            minHeight = dp(44)
             fontFeatureSettings = "tnum"
             setPadding(dp(8), dp(4), dp(8), dp(4))
             setTextColor(if (active) Color.BLACK else WHITE)
@@ -1031,8 +1040,8 @@ class MainActivity : AppCompatActivity() {
                                 if (afLocked) {
                                     afLocked = false
                                     b.afLockBadge.visibility = View.GONE
-                                    cameraController.setAeAfLocked(false)
                                     showFocusReticle(ev.x, ev.y, doublePulse = false)
+                                    cameraController.triggerFocusAndMeter(nx, ny)
                                 } else {
                                     showFocusReticle(ev.x, ev.y, doublePulse = false)
                                     cameraController.triggerFocusAndMeter(nx, ny)
@@ -1162,6 +1171,8 @@ class MainActivity : AppCompatActivity() {
             val tv = TextView(this).apply {
                 text = tab.label
                 textSize = 12f
+                minHeight = dp(44)
+                gravity = Gravity.CENTER
                 isAllCaps = false
                 setPadding(dp(12), dp(8), dp(12), dp(8))
                 setTextColor(if (tab == activeTab) AMBER else SECONDARY)
@@ -1413,7 +1424,7 @@ class MainActivity : AppCompatActivity() {
                 text = label
                 textSize = 11f
                 gravity = Gravity.CENTER
-                minHeight = dp(34)
+                minHeight = dp(44)
                 setPadding(dp(8), dp(4), dp(8), dp(4))
                 setTextColor(if (active) 0xFF000000.toInt() else WHITE)
                 background = GradientDrawable().apply {
@@ -1474,7 +1485,7 @@ class MainActivity : AppCompatActivity() {
         val commitPill = {
             if (!suppressTextWatcher) {
                 val parsed = row.paramValue.text.toString().toFloatOrNull()
-                if (parsed != null) {
+                if (parsed != null && parsed.isFinite()) {
                     val clamped = parsed.coerceIn(min, max)
                     pushUndoSnapshot()
                     row.paramSlider.value = clamped
@@ -1483,10 +1494,12 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     row.paramValue.setText(formatValue(row.paramSlider.value))
                 }
+                row.paramValue.clearFocus()
             }
         }
         row.paramValue.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_DONE) {
+                haptic(row.paramValue)
                 commitPill()
                 clearKeyboard()
                 true
@@ -1550,7 +1563,7 @@ class MainActivity : AppCompatActivity() {
                 text = label
                 textSize = 11f
                 gravity = Gravity.CENTER
-                minHeight = dp(34)
+                minHeight = dp(44)
                 setPadding(dp(8), dp(4), dp(8), dp(4))
                 setTextColor(if (active) 0xFF000000.toInt() else WHITE)
                 background = GradientDrawable().apply {
@@ -1613,7 +1626,7 @@ class MainActivity : AppCompatActivity() {
         val commitPill = {
             if (!suppressTextWatcher) {
                 val parsed = row.paramValue.text.toString().toFloatOrNull()
-                if (parsed != null) {
+                if (parsed != null && parsed.isFinite()) {
                     val clamped = parsed.coerceIn(min, max)
                     pushUndoSnapshot()
                     row.paramSlider.value = clamped
@@ -1622,10 +1635,12 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     row.paramValue.setText(formatValue(row.paramSlider.value))
                 }
+                row.paramValue.clearFocus()
             }
         }
         row.paramValue.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_DONE) {
+                haptic(row.paramValue)
                 commitPill()
                 clearKeyboard()
                 true
@@ -1715,7 +1730,8 @@ class MainActivity : AppCompatActivity() {
             val tv = TextView(this).apply {
                 text = lens.label
                 textSize = 12f
-                minWidth = dp(42)
+                minWidth = dp(44)
+                minHeight = dp(44)
                 gravity = Gravity.CENTER
                 setPadding(dp(8), dp(4), dp(8), dp(4))
                 setTextColor(if (selected) AMBER else WHITE)
@@ -1815,39 +1831,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showFocusReticle(x: Float, y: Float, doublePulse: Boolean) {
-        val size = dp(56)
-        b.focusReticle.animate().cancel()
-        b.focusReticle.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            setStroke(dp(2), AMBER)
-            cornerRadius = dp(4).toFloat()
-        }
-        b.focusReticle.x = b.viewfinderSurface.x + x - size / 2f
-        b.focusReticle.y = b.viewfinderSurface.y + y - size / 2f
-        b.focusReticle.scaleX = 1.25f
-        b.focusReticle.scaleY = 1.25f
-        b.focusReticle.alpha = 1f
-        b.focusReticle.visibility = View.VISIBLE
-
-        if (doublePulse) {
-            b.focusReticle.animate()
-                .scaleX(1f).scaleY(1f).setDuration(120L)
-                .withEndAction {
-                    b.focusReticle.animate().scaleX(1.12f).scaleY(1.12f).setDuration(90L)
-                        .withEndAction {
-                            b.focusReticle.animate().scaleX(1f).scaleY(1f).setDuration(90L)
-                                .withEndAction {
-                                    b.focusReticle.animate().alpha(0.3f).setStartDelay(1200L).setDuration(250L).start()
-                                }.start()
-                        }.start()
-                }.start()
-        } else {
-            b.focusReticle.animate()
-                .scaleX(1f).scaleY(1f).setDuration(140L)
-                .withEndAction {
-                    b.focusReticle.animate().alpha(0.3f).setStartDelay(1500L).setDuration(250L).start()
-                }.start()
-        }
+        b.focusReticle.showSeekingAt(
+            b.viewfinderSurface.x + x,
+            b.viewfinderSurface.y + y,
+            locked = doublePulse
+        )
     }
 
     private fun setupBackNavigation() {

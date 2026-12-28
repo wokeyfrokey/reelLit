@@ -35,6 +35,7 @@ class CinemaCameraController(
     interface Listener {
         fun onLensesReady(lenses: List<PhysicalLens>, activeIndex: Int)
         fun onTelemetry(iso: Int, shutterNs: Long, actualFps: Int)
+        fun onAfStateChanged(isFocused: Boolean, isScanning: Boolean) {}
         fun onError(message: String)
     }
 
@@ -94,6 +95,9 @@ class CinemaCameraController(
     private var exposureRange: Range<Long> = Range(100_000L, 1_000_000_000L / 10L)
     private var sensorOrientation: Int = 90
     @Volatile private var aeAfLocked: Boolean = false
+    private var lastAfFocused: Boolean? = null
+    private var lastAfScanning: Boolean? = null
+    private var afTriggerMinFrame: Long = 0L
     // Monotonic open-generation counter: invalidates stale StateCallback /
     // onConfigured results when lenses are switched rapidly, preventing a
     // leaked second CameraDevice or a dead session being adopted.
@@ -121,7 +125,10 @@ class CinemaCameraController(
         normX: Float,
         normY: Float
     ): MeteringRectangle {
-        val (sx, sy) = displayNormToSensor(normX, normY)
+        val zoom = lenses.getOrNull(activeLensIndex)?.zoomRatio?.coerceAtLeast(1f) ?: 1f
+        val du = 0.5f + (normX.coerceIn(0f, 1f) - 0.5f) / zoom
+        val dv = 0.5f + (normY.coerceIn(0f, 1f) - 0.5f) / zoom
+        val (sx, sy) = displayNormToSensor(du, dv)
         val cx = (sx * activeArray.width()).roundToInt()
         val cy = (sy * activeArray.height()).roundToInt()
         val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).roundToInt()
@@ -292,15 +299,18 @@ class CinemaCameraController(
             val rect = meteringRectFor(activeArray, normX, normY)
 
             runCatching {
+                afTriggerMinFrame = Long.MAX_VALUE
+                lastAfFocused = null
+                lastAfScanning = null
                 val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                     applyBaseSettings(this)
                     set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
                     set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
                     set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
                 }
-                session.capture(req.build(), captureCallback, handler)
+                session.capture(req.build(), triggerCaptureCallback, handler)
                 updateRepeatingRequest()
-            }
+            }.onFailure { afTriggerMinFrame = 0L }
         }
     }
 
@@ -324,15 +334,18 @@ class CinemaCameraController(
             val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
             val rect = meteringRectFor(activeArray, normX, normY)
             runCatching {
+                afTriggerMinFrame = Long.MAX_VALUE
+                lastAfFocused = null
+                lastAfScanning = null
                 val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                     applyBaseSettings(this)
                     set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
                     set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
                     set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
                 }
-                session.capture(req.build(), captureCallback, handler)
+                session.capture(req.build(), triggerCaptureCallback, handler)
                 updateRepeatingRequest()
-            }
+            }.onFailure { afTriggerMinFrame = 0L }
         }
     }
 
@@ -603,6 +616,30 @@ class CinemaCameraController(
         cameraDevice = null
         previewSurface?.release()
         previewSurface = null
+        lastAfFocused = null
+        lastAfScanning = null
+        afTriggerMinFrame = 0L
+    }
+
+    private val triggerCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureStarted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            timestamp: Long,
+            frameNumber: Long
+        ) {
+            afTriggerMinFrame = frameNumber
+            lastAfFocused = null
+            lastAfScanning = null
+        }
+
+        override fun onCaptureFailed(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            failure: android.hardware.camera2.CaptureFailure
+        ) {
+            afTriggerMinFrame = 0L
+        }
     }
 
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -628,6 +665,21 @@ class CinemaCameraController(
                 semiAutoExposureNs = shutter
             } else if (!aeAfLocked && (hasManualIso xor hasManualSs)) {
                 runSemiAutoAeStep(cfg, hasManualIso, hasManualSs)
+            }
+
+            val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+            if (afState != null && result.frameNumber >= afTriggerMinFrame) {
+                val isScanning =
+                    afState == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN ||
+                        afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
+                val isFocused =
+                    afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                        afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
+                if (isFocused != lastAfFocused || isScanning != lastAfScanning) {
+                    lastAfFocused = isFocused
+                    lastAfScanning = isScanning
+                    listener.onAfStateChanged(isFocused, isScanning)
+                }
             }
 
             if (now - lastEmitMs >= 120L) {
