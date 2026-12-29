@@ -172,12 +172,8 @@ class MainActivity : AppCompatActivity() {
             // Top bar spans left of the right rail
             cs.connect(R.id.topTelemetryBar, ConstraintSet.END, R.id.bottomDeck, ConstraintSet.START)
 
-            // Lens capsule + scrubber stack sit cleanly below the 16:9 viewport on the left
-            cs.connect(R.id.lensCapsule, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM, dp(6))
-            cs.connect(R.id.lensCapsule, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
-            cs.connect(R.id.lensCapsule, ConstraintSet.END, R.id.bottomDeck, ConstraintSet.START)
-
-            cs.connect(R.id.scrubberStack, ConstraintSet.BOTTOM, R.id.lensCapsule, ConstraintSet.TOP, dp(4))
+            // Scrubber stack sits cleanly below the 16:9 viewport on the left (lensCapsule floats inside viewfinder)
+            cs.connect(R.id.scrubberStack, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM, dp(6))
             cs.connect(R.id.scrubberStack, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
             cs.connect(R.id.scrubberStack, ConstraintSet.END, R.id.bottomDeck, ConstraintSet.START)
 

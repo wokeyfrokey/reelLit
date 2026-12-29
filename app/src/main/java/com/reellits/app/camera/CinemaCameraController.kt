@@ -89,6 +89,7 @@ class CinemaCameraController(
     @Volatile private var aeFrameCounter: Int = 0
 
     private var logicalCameraId: String = "0"
+    @Volatile private var preferredNrMode: Int = CaptureRequest.NOISE_REDUCTION_MODE_OFF
     private var evStepSize: Float = 1f / 3f
     private var evRange: Range<Int> = Range(-6, 6)
     private var isoRange: Range<Int> = Range(50, 3200)
@@ -362,6 +363,12 @@ class CinemaCameraController(
         logicalCameraId = backId
         val chars = cameraManager.getCameraCharacteristics(backId)
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+        preferredNrMode = when {
+            nrModes != null && nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL) ->
+                CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
+            else -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
+        }
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.let {
             evStepSize = it.toFloat()
         }
@@ -559,13 +566,12 @@ class CinemaCameraController(
         val surface = previewSurface ?: return
         builder.addTarget(surface)
 
-        // Clean HAL stream: EDGE_MODE stays OFF (no synthetic sharpening halos),
-        // but NOISE_REDUCTION_MODE_FAST (video-appropriate minimal NR) keeps raw
-        // sensor gain noise from showing up as chunky chroma "grain" whenever
-        // the camera pans into dimmer light (AE raises ISO and motion defeats
-        // residual temporal smoothing). Our film grain shader supplies texture.
+        // Clean HAL stream: EDGE_MODE stays OFF (no synthetic sharpening halos).
+        // Prefer NOISE_REDUCTION_MODE_MINIMAL when supported (removes high-ISO
+        // chroma blotches without FAST's luminance micro-detail smearing),
+        // otherwise fall back to OFF matching phosLit.
         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, preferredNrMode)
         builder.set(
             CaptureRequest.CONTROL_AF_MODE,
             if (aeAfLocked) CaptureRequest.CONTROL_AF_MODE_AUTO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO

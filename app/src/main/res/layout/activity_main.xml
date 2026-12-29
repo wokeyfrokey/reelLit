@@ -80,6 +80,22 @@
             app:layout_constraintStart_toStartOf="@id/viewfinderSurface"
             app:layout_constraintTop_toTopOf="@id/viewfinderSurface" />
 
+        <!-- Floating Lens Switcher Capsule (inside bottom of viewfinder for full vertical height) -->
+        <LinearLayout
+            android:id="@+id/lensCapsule"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:layout_marginBottom="10dp"
+            android:background="@drawable/bg_capsule_pill"
+            android:elevation="6dp"
+            android:gravity="center"
+            android:orientation="horizontal"
+            android:paddingStart="6dp"
+            android:paddingEnd="6dp"
+            app:layout_constraintBottom_toBottomOf="@id/viewfinderSurface"
+            app:layout_constraintEnd_toEndOf="@id/viewfinderSurface"
+            app:layout_constraintStart_toStartOf="@id/viewfinderSurface" />
+
     </androidx.constraintlayout.widget.ConstraintLayout>
 
     <!-- Ultra-clean 3-zone Top Telemetry Bar -->
@@ -434,7 +450,7 @@
         android:orientation="vertical"
         android:paddingStart="16dp"
         android:paddingEnd="16dp"
-        app:layout_constraintBottom_toTopOf="@id/lensCapsule"
+        app:layout_constraintBottom_toTopOf="@id/bottomDeck"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent">
 
@@ -512,21 +528,6 @@
                 android:textSize="12sp" />
         </LinearLayout>
     </LinearLayout>
-
-    <!-- Floating Lens Switcher Capsule -->
-    <LinearLayout
-        android:id="@+id/lensCapsule"
-        android:layout_width="wrap_content"
-        android:layout_height="44dp"
-        android:layout_marginBottom="10dp"
-        android:background="@drawable/bg_capsule_pill"
-        android:gravity="center"
-        android:orientation="horizontal"
-        android:paddingStart="6dp"
-        android:paddingEnd="6dp"
-        app:layout_constraintBottom_toTopOf="@id/bottomDeck"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent" />
 
     <!-- Unified Bottom Deck (CAMERA <-> PRESET_EDITOR) -->
     <FrameLayout

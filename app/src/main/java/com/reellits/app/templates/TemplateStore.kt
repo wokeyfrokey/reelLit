@@ -164,7 +164,7 @@ class TemplateStore(context: Context) {
             highlightHue = 42f,
             highlightSat = 0.10f,
             grain = 0.32f,
-            grainSize = 0.36f,
+            grainSize = 0.18f,
             grainSoftness = 0.55f,
             grainColor = 0.35f,
             fade = 0.10f,
@@ -177,7 +177,7 @@ class TemplateStore(context: Context) {
 
     companion object {
         private const val KEY_SEED_VERSION = "preset_seed_version"
-        private const val CURRENT_SEED_VERSION = 5
+        private const val CURRENT_SEED_VERSION = 6
 
         fun toJson(p: CinemaLookParams): JSONObject = JSONObject().apply {
             put("schema", 2)

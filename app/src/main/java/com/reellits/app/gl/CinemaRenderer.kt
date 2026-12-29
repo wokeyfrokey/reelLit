@@ -708,7 +708,7 @@ class CinemaRenderer(
             GLES30.glUniform1i(uBlurIsOes, 1)
             GLES30.glUniformMatrix4fv(uBlurStMatrix, 1, false, stMatrix, 0)
             GLES30.glUniform2f(uBlurContentScale, 1f, 1f)
-            GLES30.glUniform1f(uBlurThreshold, 0.84f)
+            GLES30.glUniform1f(uBlurThreshold, 0.86f)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
             // Pass 2: Vertical blur fboA -> fboB
@@ -1297,7 +1297,7 @@ class CinemaRenderer(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, curveTextureId)
         GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, 256, 1, 0,
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, 256, 1, 0,
             GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, curveBytes
         )
     }
@@ -1829,23 +1829,17 @@ void main() {
     vec2 caOff = caCentered * (dot(caCentered, caCentered) + 0.12) * (uChromaAb * 0.045);
     vec3 col = sampleCamCA(uv, caOff);
     if (uLensSoftness > 0.001) {
-        vec2 softTexel = uTexelSize / max(uContentScale, vec2(1e-3));
-        vec2 r1 = softTexel * mix(1.2, 3.6, uLensSoftness);
-        vec2 r2 = softTexel * mix(2.4, 7.2, uLensSoftness);
-        vec3 soft = col * 0.24
-            + sampleCamCA(uv + vec2(r1.x, 0.0), caOff) * 0.10
-            + sampleCamCA(uv - vec2(r1.x, 0.0), caOff) * 0.10
-            + sampleCamCA(uv + vec2(0.0, r1.y), caOff) * 0.10
-            + sampleCamCA(uv - vec2(0.0, r1.y), caOff) * 0.10
-            + sampleCamCA(uv + r1, caOff) * 0.06
-            + sampleCamCA(uv - r1, caOff) * 0.06
-            + sampleCamCA(uv + vec2(r1.x, -r1.y), caOff) * 0.06
-            + sampleCamCA(uv + vec2(-r1.x, r1.y), caOff) * 0.06
-            + sampleCamCA(uv + vec2(r2.x, 0.0), caOff) * 0.03
-            + sampleCamCA(uv - vec2(r2.x, 0.0), caOff) * 0.03
-            + sampleCamCA(uv + vec2(0.0, r2.y), caOff) * 0.03
-            + sampleCamCA(uv - vec2(0.0, r2.y), caOff) * 0.03;
-        col = mix(col, soft, clamp(uLensSoftness * 0.85, 0.0, 0.85));
+        vec2 soft = (vec2(0.0028) * vec2(1.0, uFrameAspect)) / max(uContentScale, vec2(1e-3));
+        vec3 softSum = col * 0.28
+            + sampleCamCA(uv + vec2(soft.x, 0.0), caOff) * 0.11
+            + sampleCamCA(uv - vec2(soft.x, 0.0), caOff) * 0.11
+            + sampleCamCA(uv + vec2(0.0, soft.y), caOff) * 0.11
+            + sampleCamCA(uv - vec2(0.0, soft.y), caOff) * 0.11
+            + sampleCamCA(uv + soft, caOff) * 0.07
+            + sampleCamCA(uv - soft, caOff) * 0.07
+            + sampleCamCA(uv + vec2(soft.x, -soft.y), caOff) * 0.07
+            + sampleCamCA(uv + vec2(-soft.x, soft.y), caOff) * 0.07;
+        col = mix(col, softSum, clamp(uLensSoftness * 0.85, 0.0, 0.85));
     }
 
     // 5-tap unsharp mask sharpen — luma-only: the 4-1-4-1-4 detail kernel sums
@@ -1879,7 +1873,7 @@ void main() {
     col.b *= (1.0 + uTint * 0.07);
     col += uBrightness * 0.22;
 
-    float cFactor = 1.0 + uContrast * 0.55;
+    float cFactor = clamp(1.0 + uContrast, 0.2, 2.0);
     col = (col - 0.5) * cFactor + 0.5;
 
     float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
@@ -1888,7 +1882,7 @@ void main() {
     col += uShadows * shadowW * 0.35;
     col += uHighlights * highlightW * 0.35;
     col += uWhites * smoothstep(0.65, 1.0, luma) * 0.25;
-    col -= uBlacks * smoothstep(0.35, 0.0, luma) * 0.25;
+    col += uBlacks * (1.0 - smoothstep(0.0, 0.5, luma)) * 0.35;
     col = (col - 0.35 * (1.0 - luma)) * (1.0 + uDehaze * 0.30) + 0.35 * (1.0 - luma);
 
     // Stage 2 Clarity — strict pre-grade, hue-preserving luminance local contrast.
@@ -1905,8 +1899,8 @@ void main() {
         float blurPreGradeLuma = dot(max(blurPreGrade, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
         float detailLuma = rawPreGradeLuma - blurPreGradeLuma;
         float curLuma = dot(max(col, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-        float midtoneWeight = smoothstep(0.02, 0.18, curLuma) * (1.0 - smoothstep(0.82, 0.99, curLuma));
-        float targetLuma = max(curLuma + detailLuma * (uClarity * 0.55) * midtoneWeight, 0.0);
+        float midtoneWeight = 4.0 * curLuma * (1.0 - curLuma);
+        float targetLuma = max(curLuma + detailLuma * (uClarity * 0.90) * midtoneWeight, 0.0);
         float lumaScale = clamp(targetLuma / max(curLuma, 1e-4), 0.35, 2.25);
         col *= lumaScale;
     }
@@ -1967,23 +1961,17 @@ void main() {
     if (uHalation > 0.001 || uBloom > 0.001) {
         vec2 blurUv = clamp((uv - 0.5) * uContentScale + 0.5, 0.0, 1.0);
         vec3 blurCol = texture(uBlurTex, blurUv).rgb;
+        vec3 blurEnergy = pow(max(blurCol, vec3(0.0)), vec3(1.8));
+        float scatter = mix(1.0, 0.35, smoothstep(0.65, 1.0, dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722))));
         vec3 glow = vec3(0.0);
-        // Halation: red-orange scatter onto the bright-pass field
-        // (phosLit coefficients: vec3(1.0, 0.24, 0.04) * uHalation * 1.15)
         if (uHalation > 0.001) {
-            glow += blurCol * vec3(1.0, 0.24, 0.04) * (uHalation * 1.15);
+            glow += blurEnergy * vec3(1.0, 0.24, 0.04) * (uHalation * 1.05 * scatter);
         }
-        // Bloom: neutral Pro-Mist diffusion. Screen blend adds (1 - col) * glow,
-        // so it needs a larger coefficient than the old additive 0.45 to read
-        // at the same perceived strength, and the 0.84 bright-pass knee reduced
-        // the glow field: 1.35 keeps bloom clearly visible on mid/high slider
-        // values while still rolling off smoothly (no hard-clip blowout).
         if (uBloom > 0.001) {
-            glow += blurCol * (uBloom * 1.35);
+            glow += blurEnergy * (uBloom * 0.72 * scatter);
         }
         // Screen blend (never additive): bright cloud cores / sunlit windows
-        // roll off smoothly instead of hard-clipping into flat orange/white
-        // blocks and daylit cloud rims no longer tint pink/yellow on a blue sky.
+        // roll off smoothly without hazing dark bezels, skin, or mid-tone walls.
         col = 1.0 - (1.0 - clamp(col, 0.0, 1.0)) * (1.0 - clamp(glow, 0.0, 1.0));
     }
 
@@ -2048,7 +2036,7 @@ void main() {
         float sat = (maxC > 1e-4) ? (maxC - minC) / maxC : 0.0;
         if (maxC > 1e-4 && sat > 1e-4) {
             // Protect near-black noise while keeping saturated deep blues active
-            float shadowGuard = smoothstep(0.02, 0.14, maxC);
+            float shadowGuard = smoothstep(0.02, 0.18, maxC);
             // Taper dye darkening out of clipped/near-white clouds so blue sky
             // never gets carved with sharp solarized borders at cloud edges
             float highlightGuard = 1.0 - smoothstep(0.72, 0.96, maxC);
@@ -2146,7 +2134,7 @@ void main() {
         // original 0.42 monochrome grain to 0.22 soft dye-cloud grain so there
         // is no perceived-strength jump at softness/color 0.0 -> 0.01.
         float grainWeight = mix(0.25 + 3.0 * gLuma * (1.0 - gLuma), 4.0 * gLuma * (1.0 - gLuma), uGrainSoftness);
-        float grainAmp = mix(0.42, 0.22, clamp(max(uGrainSoftness, uGrainColor), 0.0, 1.0));
+        float grainAmp = mix(0.48, 0.28, clamp(max(uGrainSoftness, uGrainColor), 0.0, 1.0));
         col = clamp(col + dyeNoise * (uGrain * grainAmp) * grainWeight, 0.0, 1.0);
     }
     // phosLit stage 5b: RGB dye-cloud grain (per-channel silver-halide speckle,
@@ -2155,7 +2143,7 @@ void main() {
     if (uColorGrain > 0.001) {
         float cgScale = mix(1.0, 3.2, clamp(uGrainSize, 0.0, 1.0));
         vec2 dyeCell = floor(surfUv * (820.0 / cgScale));
-        float dyeSeed = fract(uTime) * 257.0;
+        float dyeSeed = mod(uTime * 257.0, 4096.0);
         float nr = hash12(dyeCell + dyeSeed + vec2(0.0, 0.0)) - 0.5;
         float ng = hash12(dyeCell + dyeSeed + vec2(31.7, 11.3)) - 0.5;
         float nb = hash12(dyeCell + dyeSeed + vec2(57.1, 91.7)) - 0.5;
