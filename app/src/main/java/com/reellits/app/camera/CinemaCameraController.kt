@@ -36,6 +36,7 @@ class CinemaCameraController(
         fun onLensesReady(lenses: List<PhysicalLens>, activeIndex: Int)
         fun onTelemetry(iso: Int, shutterNs: Long, actualFps: Int)
         fun onAfStateChanged(isFocused: Boolean, isScanning: Boolean) {}
+        fun onFacingChanged(isFront: Boolean) {}
         fun onError(message: String)
     }
 
@@ -72,7 +73,18 @@ class CinemaCameraController(
     // the same click never observe stale fps/shutter, while the camera handler
     // thread reads them for every request build.
     @Volatile private var lenses: List<PhysicalLens> = emptyList()
+    @Volatile private var rearLenses: List<PhysicalLens> = emptyList()
+    @Volatile private var frontLenses: List<PhysicalLens> = emptyList()
+    @Volatile private var frontCameraId: String? = null
+    @Volatile private var frontCameraActive: Boolean = false
+    @Volatile private var lastRearLensIndex: Int = 0
+    @Volatile private var supportsAfRegions: Boolean = true
+    @Volatile private var supportsAeRegions: Boolean = true
+    @Volatile private var isFixedFocus: Boolean = false
     @Volatile private var activeLensIndex: Int = 0
+
+    val isFrontCamera: Boolean get() = frontCameraActive
+    fun hasFrontCamera(): Boolean = frontCameraId != null
     private val configRef = AtomicReference(Config())
     private var config: Config
         get() = configRef.get()
@@ -99,6 +111,7 @@ class CinemaCameraController(
     private var lastAfFocused: Boolean? = null
     private var lastAfScanning: Boolean? = null
     private var afTriggerMinFrame: Long = 0L
+    private var isSwitchingFacing: Boolean = false
     // Monotonic open-generation counter: invalidates stale StateCallback /
     // onConfigured results when lenses are switched rapidly, preventing a
     // leaked second CameraDevice or a dead session being adopted.
@@ -126,8 +139,9 @@ class CinemaCameraController(
         normX: Float,
         normY: Float
     ): MeteringRectangle {
+        val effX = if (frontCameraActive) 1f - normX.coerceIn(0f, 1f) else normX.coerceIn(0f, 1f)
         val zoom = lenses.getOrNull(activeLensIndex)?.zoomRatio?.coerceAtLeast(1f) ?: 1f
-        val du = 0.5f + (normX.coerceIn(0f, 1f) - 0.5f) / zoom
+        val du = 0.5f + (effX - 0.5f) / zoom
         val dv = 0.5f + (normY.coerceIn(0f, 1f) - 0.5f) / zoom
         val (sx, sy) = displayNormToSensor(du, dv)
         val cx = (sx * activeArray.width()).roundToInt()
@@ -300,17 +314,26 @@ class CinemaCameraController(
             val rect = meteringRectFor(activeArray, normX, normY)
 
             runCatching {
+                val useAf = supportsAfRegions && !isFixedFocus
+                val useAe = supportsAeRegions
+                if (!useAf && !useAe) {
+                    listener.onAfStateChanged(true, false)
+                    return@post
+                }
                 afTriggerMinFrame = Long.MAX_VALUE
                 lastAfFocused = null
                 lastAfScanning = null
                 val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                     applyBaseSettings(this)
-                    set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
-                    set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
-                    set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    if (useAf) {
+                        set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+                        set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    }
+                    if (useAe) set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
                 }
                 session.capture(req.build(), triggerCaptureCallback, handler)
                 updateRepeatingRequest()
+                if (!useAf) listener.onAfStateChanged(true, false)
             }.onFailure { afTriggerMinFrame = 0L }
         }
     }
@@ -335,17 +358,26 @@ class CinemaCameraController(
             val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
             val rect = meteringRectFor(activeArray, normX, normY)
             runCatching {
+                val useAf = supportsAfRegions && !isFixedFocus
+                val useAe = supportsAeRegions
+                if (!useAf && !useAe) {
+                    listener.onAfStateChanged(true, false)
+                    return@post
+                }
                 afTriggerMinFrame = Long.MAX_VALUE
                 lastAfFocused = null
                 lastAfScanning = null
                 val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                     applyBaseSettings(this)
-                    set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
-                    set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
-                    set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    if (useAf) {
+                        set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+                        set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    }
+                    if (useAe) set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
                 }
                 session.capture(req.build(), triggerCaptureCallback, handler)
                 updateRepeatingRequest()
+                if (!useAf) listener.onAfStateChanged(true, false)
             }.onFailure { afTriggerMinFrame = 0L }
         }
     }
@@ -354,14 +386,8 @@ class CinemaCameraController(
     fun currentConfig(): Config = config
     fun sensorOrientationDeg(): Int = sensorOrientation
 
-    private fun enumerateLenses() {
-        val backId = cameraManager.cameraIdList.firstOrNull { id ->
-            val c = cameraManager.getCameraCharacteristics(id)
-            c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-        } ?: return
-
-        logicalCameraId = backId
-        val chars = cameraManager.getCameraCharacteristics(backId)
+    private fun loadCharacteristicsFor(cameraId: String) {
+        val chars = cameraManager.getCameraCharacteristics(cameraId)
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
         preferredNrMode = when {
@@ -369,14 +395,92 @@ class CinemaCameraController(
                 CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
             else -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
         }
-        chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.let {
-            evStepSize = it.toFloat()
-        }
-        chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.let {
-            evRange = it
-        }
+        chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.let { evStepSize = it.toFloat() }
+        chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.let { evRange = it }
         chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { isoRange = it }
         chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { exposureRange = it }
+        supportsAfRegions = (chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0
+        supportsAeRegions = (chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0
+        isFixedFocus = (chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f) == 0f
+    }
+
+    fun toggleCameraFacing() {
+        handler?.post {
+            if (isSwitchingFacing) return@post
+            val fId = frontCameraId ?: return@post
+            if (surfaceTexture == null) return@post
+            isSwitchingFacing = true
+            try {
+                if (!frontCameraActive) {
+                    lastRearLensIndex = activeLensIndex
+                    frontCameraActive = true
+                    lenses = frontLenses
+                    activeLensIndex = 0
+                } else {
+                    frontCameraActive = false
+                    lenses = rearLenses
+                    if (lenses.isEmpty()) return@post
+                    activeLensIndex = lastRearLensIndex.coerceIn(lenses.indices)
+                }
+                aeAfLocked = false
+                lastAfFocused = null
+                lastAfScanning = null
+                afTriggerMinFrame = 0L
+                val target = lenses.getOrNull(activeLensIndex) ?: return@post
+                val targetId = if (frontCameraActive) fId else target.logicalCameraId
+                loadCharacteristicsFor(targetId)
+                val updated = configRef.updateAndGet { prev ->
+                    val fps = if (prev.targetFps in target.supportedFps) prev.targetFps
+                    else target.supportedFps.minByOrNull { abs(it - prev.targetFps) } ?: 30
+                    val use4k = prev.use4k && target.supports4k
+                    val iso = prev.manualIso?.takeIf { it in isoRange.lower..isoRange.upper }
+                    val frameDur = 1_000_000_000L / fps.coerceIn(24, 60)
+                    val maxExp = maxOf(exposureRange.lower, minOf(exposureRange.upper, frameDur - 1L))
+                    val ss = prev.manualShutterNs?.takeIf { it in exposureRange.lower..maxExp }
+                    val next = prev.copy(
+                        targetFps = fps,
+                        use4k = use4k,
+                        manualIso = iso,
+                        manualShutterNs = ss,
+                        evCompSteps = prev.evCompSteps.coerceIn(evRange.lower, evRange.upper)
+                    )
+                    resnapShutter180(prev, next)
+                }
+                semiAutoIso = lastAutoIso.coerceIn(isoRange.lower, isoRange.upper)
+                val frameDur = 1_000_000_000L / updated.targetFps.coerceIn(24, 60)
+                val maxSemiExp = maxOf(exposureRange.lower, minOf(exposureRange.upper, frameDur - 1L))
+                semiAutoExposureNs = lastAutoExposureNs.coerceIn(exposureRange.lower, maxSemiExp)
+                openCameraInternal(targetId)
+                listener.onFacingChanged(frontCameraActive)
+                listener.onLensesReady(lenses, activeLensIndex)
+            } finally {
+                isSwitchingFacing = false
+            }
+        }
+    }
+
+    private fun enumerateLenses() {
+        val backId = cameraManager.cameraIdList.firstOrNull { id ->
+            val c = cameraManager.getCameraCharacteristics(id)
+            c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+        } ?: return
+
+        frontCameraId = cameraManager.cameraIdList.firstOrNull { id ->
+            val c = cameraManager.getCameraCharacteristics(id)
+            c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+        }
+        frontCameraId?.let { fid ->
+            val fc = cameraManager.getCameraCharacteristics(fid)
+            val fRanges = fc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+            val fFps = supportedTargetFps(fRanges)
+            val f4k = supportsVideoSize(fc, Size(3840, 2160))
+            val fFocal = fc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 3.5f
+            frontLenses = listOf(PhysicalLens(fid, null, "1x", fFocal, 1f, fFps, f4k))
+        }
+
+        logicalCameraId = backId
+        val chars = cameraManager.getCameraCharacteristics(backId)
+        loadCharacteristicsFor(backId)
 
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
         val logicalFps = supportedTargetFps(fpsRanges)
@@ -408,6 +512,8 @@ class CinemaCameraController(
                 )
             }
             activeLensIndex = lenses.indexOfFirst { it.label == "1x" }.coerceAtLeast(0)
+            rearLenses = lenses
+            lastRearLensIndex = activeLensIndex
             return
         }
 
@@ -451,6 +557,8 @@ class CinemaCameraController(
             )
         }
         activeLensIndex = mainIdx.coerceIn(lenses.indices)
+        rearLenses = lenses
+        lastRearLensIndex = activeLensIndex
     }
 
     private fun supportedTargetFps(ranges: Array<out Range<Int>>): List<Int> {

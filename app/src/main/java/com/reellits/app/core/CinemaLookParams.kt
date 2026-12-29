@@ -2,6 +2,13 @@ package com.reellits.app.core
 
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.min
+
+private fun Float.finiteOr(neutral: Float): Float = if (isFinite()) this else neutral
+private fun Float.wrapHue(): Float {
+    val v = finiteOr(0f)
+    return ((v % 360f) + 360f) % 360f
+}
 
 /**
  * Aspect gate mask rendered identically in both viewfinder and exported MP4.
@@ -185,17 +192,97 @@ data class CinemaLookParams(
         return copy(hslBands = next)
     }
 
+    fun deepCopy(id: String = this.id, name: String = this.name): CinemaLookParams = copy(
+        id = id,
+        name = name,
+        lumaCurve = lumaCurve.map { it.copy() },
+        redCurve = redCurve.map { it.copy() },
+        greenCurve = greenCurve.map { it.copy() },
+        blueCurve = blueCurve.map { it.copy() },
+        hslBands = hslBands.map { it.copy() }
+    ).sanitized()
+
+    fun sanitized(): CinemaLookParams = copy(
+        intensity = intensity.finiteOr(1f).coerceIn(0f, 1f),
+        exposureEv = exposureEv.finiteOr(0f).coerceIn(-3f, 3f),
+        warmth = warmth.finiteOr(0f).coerceIn(-1f, 1f),
+        tint = tint.finiteOr(0f).coerceIn(-1f, 1f),
+        brightness = brightness.finiteOr(0f).coerceIn(-1f, 1f),
+        contrast = contrast.finiteOr(0f).coerceIn(-1f, 1f),
+        whites = whites.finiteOr(0f).coerceIn(-1f, 1f),
+        blacks = blacks.finiteOr(0f).coerceIn(-1f, 1f),
+        shadows = shadows.finiteOr(0f).coerceIn(-1f, 1f),
+        highlights = highlights.finiteOr(0f).coerceIn(-1f, 1f),
+        dehaze = dehaze.finiteOr(0f).coerceIn(-1f, 1f),
+        clarity = clarity.finiteOr(0f).coerceIn(-1f, 1f),
+        chromaAberration = chromaAberration.finiteOr(0f).coerceIn(0f, 1f),
+        sharpen = sharpen.finiteOr(0f).coerceIn(0f, 1f),
+        lensSoftness = lensSoftness.finiteOr(0f).coerceIn(0f, 1f),
+        lumaCurve = sanitizeCurve(lumaCurve),
+        redCurve = sanitizeCurve(redCurve),
+        greenCurve = sanitizeCurve(greenCurve),
+        blueCurve = sanitizeCurve(blueCurve),
+        vibrance = vibrance.finiteOr(0f).coerceIn(-1f, 1f),
+        saturation = saturation.finiteOr(0f).coerceIn(-1f, 1f),
+        colorDensity = colorDensity.finiteOr(0f).coerceIn(0f, 1f),
+        hslBands = List(HslBand.entries.size) { i ->
+            val adj = hslBands.getOrNull(i) ?: HslAdjustment()
+            HslAdjustment(
+                hue = adj.hue.finiteOr(0f).coerceIn(-1f, 1f),
+                saturation = adj.saturation.finiteOr(0f).coerceIn(-1f, 1f),
+                luminance = adj.luminance.finiteOr(0f).coerceIn(-1f, 1f)
+            )
+        },
+        shadowHue = shadowHue.wrapHue(),
+        shadowSat = shadowSat.finiteOr(0f).coerceIn(0f, 1f),
+        midtoneHue = midtoneHue.wrapHue(),
+        midtoneSat = midtoneSat.finiteOr(0f).coerceIn(0f, 1f),
+        highlightHue = highlightHue.wrapHue(),
+        highlightSat = highlightSat.finiteOr(0f).coerceIn(0f, 1f),
+        globalHue = globalHue.wrapHue(),
+        globalSat = globalSat.finiteOr(0f).coerceIn(0f, 1f),
+        splitBlending = splitBlending.finiteOr(0.5f).coerceIn(0f, 1f),
+        splitBalance = splitBalance.finiteOr(0f).coerceIn(-1f, 1f),
+        calibRedHue = calibRedHue.finiteOr(0f).coerceIn(-1f, 1f),
+        calibRedSat = calibRedSat.finiteOr(0f).coerceIn(-1f, 1f),
+        calibGreenHue = calibGreenHue.finiteOr(0f).coerceIn(-1f, 1f),
+        calibGreenSat = calibGreenSat.finiteOr(0f).coerceIn(-1f, 1f),
+        calibBlueHue = calibBlueHue.finiteOr(0f).coerceIn(-1f, 1f),
+        calibBlueSat = calibBlueSat.finiteOr(0f).coerceIn(-1f, 1f),
+        halation = halation.finiteOr(0f).coerceIn(0f, 1f),
+        bloom = bloom.finiteOr(0f).coerceIn(0f, 1f),
+        highlightRolloff = highlightRolloff.finiteOr(0f).coerceIn(0f, 1f),
+        grain = grain.finiteOr(0f).coerceIn(0f, 1f),
+        grainSize = grainSize.finiteOr(0.5f).coerceIn(0f, 1f),
+        grainSoftness = grainSoftness.finiteOr(0f).coerceIn(0f, 1f),
+        grainColor = grainColor.finiteOr(0f).coerceIn(0f, 1f),
+        colorGrain = colorGrain.finiteOr(0f).coerceIn(0f, 1f),
+        lightLeak = lightLeak.finiteOr(0f).coerceIn(0f, 1f),
+        fade = fade.finiteOr(0f).coerceIn(0f, 1f),
+        vignette = vignette.finiteOr(0f).coerceIn(0f, 1f),
+        gateWeave = gateWeave.finiteOr(0f).coerceIn(0f, 1f),
+        imperfectionShake = imperfectionShake.finiteOr(0f).coerceIn(0f, 1f),
+        rollingShake = rollingShake.finiteOr(0f).coerceIn(0f, 1f),
+        flicker = flicker.finiteOr(0f).coerceIn(0f, 1f),
+        frameOffsetJitter = frameOffsetJitter.finiteOr(0f).coerceIn(0f, 1f),
+        frameLineSlip = frameLineSlip.finiteOr(0f).coerceIn(0f, 1f),
+        lightLeakIntensity = lightLeakIntensity.finiteOr(0f).coerceIn(0f, 1f),
+        lightLeakFrequency = lightLeakFrequency.finiteOr(0.35f).coerceIn(0f, 1f),
+        lightLeakSpeed = lightLeakSpeed.finiteOr(0.4f).coerceIn(0f, 1f)
+    )
+
     /**
      * Evaluates a monotone cubic Hermite spline (Fritsch-Carlson) for a channel
      * into a 256-sample lookup table in [0, 1].
      */
     fun sampleCurveLut256(channel: CurveChannel, out: FloatArray, offset: Int = 0, stride: Int = 1) {
-        val pts = curveFor(channel).sortedBy { it.x }.ifEmpty { DEFAULT_CURVE }
-        if (pts.size == 1) {
-            val v = pts[0].y.coerceIn(0f, 1f)
+        val finite = curveFor(channel).filter { it.x.isFinite() && it.y.isFinite() }
+        if (finite.size == 1) {
+            val v = finite[0].y.coerceIn(0f, 1f)
             for (i in 0 until 256) out[offset + i * stride] = v
             return
         }
+        val pts = sanitizeCurve(finite)
         val n = pts.size
         val xs = FloatArray(n) { pts[it].x.coerceIn(0f, 1f) }
         val ys = FloatArray(n) { pts[it].y.coerceIn(0f, 1f) }
@@ -244,7 +331,7 @@ data class CinemaLookParams(
             val h01 = -2f * u3 + 3f * u2
             val h11 = u3 - u2
             val y = h00 * ys[seg] + h10 * h * t[seg] + h01 * ys[seg + 1] + h11 * h * t[seg + 1]
-            out[offset + i * stride] = y.coerceIn(0f, 1f)
+            out[offset + i * stride] = if (y.isFinite()) y.coerceIn(0f, 1f) else x
         }
     }
 
@@ -252,5 +339,30 @@ data class CinemaLookParams(
         val DEFAULT_CURVE: List<CurvePoint> = listOf(CurvePoint(0f, 0f), CurvePoint(1f, 1f))
         val DEFAULT_HSL_BANDS: List<HslAdjustment> = List(HslBand.entries.size) { HslAdjustment() }
         const val TWO_PI_F: Float = (2.0 * PI).toFloat()
+        private const val MAX_CURVE_POINTS = 12
+        private const val MIN_CURVE_DX = 1e-3f
+
+        fun sanitizeCurve(points: List<CurvePoint>): List<CurvePoint> {
+            val valid = points
+                .filter { it.x.isFinite() && it.y.isFinite() }
+                .take(MAX_CURVE_POINTS)
+                .sortedBy { it.x }
+                .map { CurvePoint(it.x.coerceIn(0f, 1f), it.y.coerceIn(0f, 1f)) }
+                .toMutableList()
+            if (valid.size < 2) return DEFAULT_CURVE
+            valid[0] = CurvePoint(0f, valid[0].y)
+            valid[valid.lastIndex] = CurvePoint(1f, valid[valid.lastIndex].y)
+            for (j in 1 until valid.lastIndex) {
+                val minX = valid[j - 1].x + MIN_CURVE_DX
+                val maxX = 1f - MIN_CURVE_DX * (valid.lastIndex - j)
+                valid[j] = CurvePoint(valid[j].x.coerceIn(minX, maxX), valid[j].y)
+            }
+            for (j in valid.lastIndex - 1 downTo 1) {
+                val maxX = valid[j + 1].x - MIN_CURVE_DX
+                val x = min(valid[j].x, maxX).coerceAtLeast(MIN_CURVE_DX * j)
+                valid[j] = CurvePoint(x, valid[j].y)
+            }
+            return valid
+        }
     }
 }

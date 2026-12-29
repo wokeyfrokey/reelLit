@@ -1,39 +1,73 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/presetJiggleContainer"
     android:layout_width="wrap_content"
     android:layout_height="wrap_content"
-    android:gravity="center_horizontal"
-    android:minWidth="62dp"
-    android:orientation="vertical"
-    android:paddingStart="6dp"
-    android:paddingEnd="6dp"
-    android:paddingTop="4dp"
-    android:paddingBottom="4dp">
+    android:clipChildren="false"
+    android:clipToPadding="false">
 
-    <FrameLayout
-        android:id="@+id/presetRing"
-        android:layout_width="46dp"
-        android:layout_height="46dp">
-
-        <TextView
-            android:id="@+id/presetGlyph"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center"
-            android:fontFeatureSettings="tnum"
-            android:textColor="@color/text_primary"
-            android:textSize="11sp"
-            android:textStyle="bold" />
-    </FrameLayout>
-
-    <TextView
-        android:id="@+id/presetName"
+    <LinearLayout
+        android:id="@+id/presetCardBody"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:ellipsize="end"
-        android:maxLines="1"
-        android:maxWidth="68dp"
-        android:textColor="@color/text_secondary"
-        android:textSize="10sp" />
-</LinearLayout>
+        android:gravity="center_horizontal"
+        android:minWidth="62dp"
+        android:orientation="vertical"
+        android:paddingStart="8dp"
+        android:paddingTop="8dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="4dp">
+
+        <FrameLayout
+            android:id="@+id/presetRing"
+            android:layout_width="46dp"
+            android:layout_height="46dp">
+
+            <TextView
+                android:id="@+id/presetGlyph"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:fontFeatureSettings="tnum"
+                android:textColor="@color/text_primary"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </FrameLayout>
+
+        <TextView
+            android:id="@+id/presetName"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:maxWidth="68dp"
+            android:textColor="@color/text_secondary"
+            android:textSize="10sp" />
+    </LinearLayout>
+
+    <FrameLayout
+        android:id="@+id/btnDeletePreset"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:layout_gravity="top|end"
+        android:clickable="true"
+        android:contentDescription="Delete preset"
+        android:focusable="true"
+        android:visibility="gone">
+
+        <ImageView
+            android:id="@+id/ivDeleteBadge"
+            android:layout_width="20dp"
+            android:layout_height="20dp"
+            android:layout_gravity="top|end"
+            android:layout_marginTop="2dp"
+            android:layout_marginEnd="2dp"
+            android:background="@drawable/bg_delete_badge"
+            android:importantForAccessibility="no"
+            android:padding="4dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_close_small" />
+    </FrameLayout>
+
+</FrameLayout>

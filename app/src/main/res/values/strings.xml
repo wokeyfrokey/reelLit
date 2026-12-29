@@ -11,4 +11,5 @@
     <string name="badge_auto">AUTO</string>
     <string name="reset_tab">Reset Tab</string>
     <string name="permission_rationale">Camera and microphone permissions are required to record film-emulated video.</string>
+    <string name="lut_tab_description">3D color profile applied independently. Swapping LUTs intentionally keeps your sliders in other tabs unchanged.</string>
 </resources>

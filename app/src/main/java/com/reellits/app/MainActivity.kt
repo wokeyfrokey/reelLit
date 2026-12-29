@@ -114,6 +114,7 @@ class MainActivity : AppCompatActivity() {
     private var afLocked = false
     private var lightLeaksExpanded = false
     private var pendingUpdate: GitHubUpdater.UpdateInfo? = null
+    private var deleteConfirmDialog: android.app.Dialog? = null
     private var activeLenses: List<CinemaCameraController.PhysicalLens> = emptyList()
     private var activeLensIdx = 0
 
@@ -333,11 +334,26 @@ class MainActivity : AppCompatActivity() {
                     activeLenses = lenses
                     activeLensIdx = activeIndex
                     rebuildLensCapsule()
+                    b.lensCapsule.visibility = if (dockState == DockState.CAMERA && activeLenses.size > 1) View.VISIBLE else View.GONE
+                    b.btnFlipCamera.visibility = if (dockState == DockState.CAMERA && cameraController.hasFrontCamera()) View.VISIBLE else View.GONE
                     updateFormatPill()
                     rebuildFormatPopover()
                     // Real HAL ranges are known now: rebuild the stop tables
                     // so they are clamped to this sensor's true capabilities.
                     configureScrubberForMode()
+                }
+            }
+
+            override fun onFacingChanged(isFront: Boolean) {
+                runOnUiThread {
+                    renderer.setMirrorX(isFront)
+                    afLocked = false
+                    b.afLockBadge.visibility = View.GONE
+                    b.focusReticle.dismiss()
+                    updateFormatPill()
+                    rebuildFormatPopover()
+                    configureScrubberForMode()
+                    updateScrubberReadout()
                 }
             }
 
@@ -419,6 +435,9 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         resumed = false
         pendingSurfaceTexture = null
+        exitDeleteMode()
+        deleteConfirmDialog?.dismiss()
+        deleteConfirmDialog = null
         if (dockState == DockState.PRESET_EDITOR) persistActivePreset()
         // Never keep the Camera2 HAL or the EGL viewfinder thread alive in
         // the background: the system silently disconnects the device there,
@@ -433,6 +452,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        deleteConfirmDialog?.dismiss()
+        deleteConfirmDialog = null
         recTimerJob?.cancel()
         if (isRecording) {
             // Mirror stopRecording(): latch the encoder EGLSurface off the codec
@@ -534,19 +555,7 @@ class MainActivity : AppCompatActivity() {
 
         b.btnSettingsDuplicatePreset.setOnClickListener { view ->
             haptic(view)
-            val dupId = "custom_${java.util.UUID.randomUUID().toString().take(8)}"
-            val cloned = activePreset.copy(id = dupId, name = "${activePreset.name} Copy")
-            presets.add(cloned)
-            templateStore.saveAll(presets)
-            activePreset = cloned
-            undoStack.clear()
-            redoStack.clear()
-            uploadCurrentLut()
-            renderer.setParams(activePreset)
-            updateFormatPill()
-            presetAdapter.submit(presets, activePreset.id)
-            b.overflowDrawer.visibility = View.GONE
-            setDockState(DockState.PRESET_EDITOR)
+            duplicateActivePreset()
         }
 
         b.btnSettingsImportPreset.setOnClickListener { view ->
@@ -583,7 +592,10 @@ class MainActivity : AppCompatActivity() {
         b.btnSettingsInstallUpdate.setOnClickListener(installPending)
         b.btnUpdateBadge.setOnClickListener(installPending)
 
-        b.btnDockLut.setOnClickListener { launchLutPicker(it) }
+        b.btnDockLut.setOnClickListener {
+            exitDeleteMode()
+            launchLutPicker(it)
+        }
     }
 
     private fun updateFormatPill(fpsOverride: Int? = null) {
@@ -996,7 +1008,9 @@ class MainActivity : AppCompatActivity() {
                     downTime = SystemClock.elapsedRealtime()
                     downX = ev.x
                     downY = ev.y
-                    if (!splitWipeOn) v.postDelayed(lockRunnable, 500L)
+                    if (!splitWipeOn && !(::presetAdapter.isInitialized && presetAdapter.isDeleteMode)) {
+                        v.postDelayed(lockRunnable, 500L)
+                    }
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -1014,6 +1028,10 @@ class MainActivity : AppCompatActivity() {
                     ) {
                         val now = SystemClock.elapsedRealtime()
                         when {
+                            ::presetAdapter.isInitialized && presetAdapter.isDeleteMode -> {
+                                exitDeleteMode()
+                                lastTapUpMs = 0L
+                            }
                             splitWipeOn && !splitDragged -> {
                                 // Tap while in split-wipe mode: exit it.
                                 splitWipeOn = false
@@ -1073,6 +1091,12 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    private fun exitDeleteMode() {
+        if (::presetAdapter.isInitialized && presetAdapter.isDeleteMode) {
+            presetAdapter.isDeleteMode = false
+        }
+    }
+
     private fun setupBottomDeck() {
         presetAdapter = PresetAdapter(
             onTapInactive = { preset ->
@@ -1092,7 +1116,14 @@ class MainActivity : AppCompatActivity() {
             onTapAdd = {
                 haptic(b.presetRecycler)
                 createNewPresetAndEdit()
-            }
+            },
+            isBuiltIn = { templateStore.isBuiltInId(it) },
+            onEnterDeleteMode = { presetAdapter.isDeleteMode = true },
+            onExitDeleteMode = { exitDeleteMode() },
+            onBlockedBuiltInLongPress = {
+                Toast.makeText(this, "Built-in film stocks cannot be deleted", Toast.LENGTH_SHORT).show()
+            },
+            onRequestDeletePreset = { showDeletePresetConfirmDialog(it) }
         )
         b.presetRecycler.setHasFixedSize(true)
         b.presetRecycler.itemAnimator = null
@@ -1111,6 +1142,17 @@ class MainActivity : AppCompatActivity() {
             setDockState(DockState.PRESET_EDITOR)
         }
 
+        b.btnFlipCamera.setOnClickListener { view ->
+            if (isRecording) return@setOnClickListener
+            exitDeleteMode()
+            haptic(view)
+            view.animate().rotationBy(180f).setDuration(240L).start()
+            afLocked = false
+            b.afLockBadge.visibility = View.GONE
+            b.focusReticle.dismiss()
+            cameraController.toggleCameraFacing()
+        }
+
         b.btnEditorDone.setOnClickListener {
             haptic(it)
             clearKeyboard()
@@ -1125,6 +1167,11 @@ class MainActivity : AppCompatActivity() {
                 clearKeyboard()
                 true
             } else false
+        }
+
+        b.btnEditorDuplicate.setOnClickListener { view ->
+            haptic(view)
+            duplicateActivePreset()
         }
 
         b.btnUndo.setOnClickListener {
@@ -1153,7 +1200,7 @@ class MainActivity : AppCompatActivity() {
             updateActivePreset(pushUndo = true) {
                 CinemaLookParams(id = it.id, name = it.name, iconKey = it.iconKey, accentHex = it.accentHex)
             }
-            renderTabContent()
+            syncAfterPresetChange()
             Toast.makeText(this, "Reset all parameters", Toast.LENGTH_SHORT).show()
             true
         }
@@ -1193,6 +1240,18 @@ class MainActivity : AppCompatActivity() {
                 addParamRow("Intensity", p.intensity, 0f, 1f, 1f) { v ->
                     updateActivePreset(false) { it.copy(intensity = v) }
                 }
+                b.editorContent.addView(TextView(this).apply {
+                    text = getString(R.string.lut_tab_description)
+                    setTextColor(SECONDARY)
+                    textSize = 11.5f
+                    maxLines = 2
+                    setLineSpacing(dp(2).toFloat(), 1f)
+                    setPadding(dp(4), 0, dp(4), 0)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(8) }
+                })
             }
             EditorTab.LIGHT -> {
                 addParamRow("Exposure EV", p.exposureEv, -3f, 3f, 0f) { v -> updateActivePreset(false) { it.copy(exposureEv = v) } }
@@ -1706,13 +1765,16 @@ class MainActivity : AppCompatActivity() {
         if (state == DockState.CAMERA) {
             b.editorDeck.visibility = View.GONE
             b.cameraDeck.visibility = View.VISIBLE
-            b.lensCapsule.visibility = View.VISIBLE
+            b.lensCapsule.visibility = if (activeLenses.size > 1) View.VISIBLE else View.GONE
+            b.btnFlipCamera.visibility = if (cameraController.hasFrontCamera()) View.VISIBLE else View.GONE
             b.scrubberStack.visibility = View.VISIBLE
             presetAdapter.submit(presets, activePreset.id)
         } else {
+            exitDeleteMode()
             b.editorPresetName.setText(activePreset.name)
             b.cameraDeck.visibility = View.GONE
             b.lensCapsule.visibility = View.GONE
+            b.btnFlipCamera.visibility = View.GONE
             b.scrubberStack.visibility = View.GONE
             b.editorDeck.visibility = View.VISIBLE
             renderTabContent()
@@ -1757,6 +1819,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startRecording() {
+        exitDeleteMode()
         b.formatPopover.visibility = View.GONE
         b.overflowDrawer.visibility = View.GONE
         val rawSize = cameraController.activeSize()
@@ -1782,6 +1845,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         isRecording = true
+        b.btnFlipCamera.isEnabled = false
+        b.btnFlipCamera.alpha = 0.35f
         renderer.attachEncoderSurface(session.inputSurface, session.width, session.height, orientSnap)
         styleShutterButton(recording = true)
         b.recTimer.visibility = View.VISIBLE
@@ -1797,6 +1862,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopRecording() {
         isRecording = false
+        b.btnFlipCamera.isEnabled = true
+        b.btnFlipCamera.alpha = 1f
         recTimerJob?.cancel()
         recTimerJob = null
         renderer.detachEncoderSurface()
@@ -1834,10 +1901,133 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun showDeletePresetConfirmDialog(preset: CinemaLookParams) {
+        deleteConfirmDialog?.dismiss()
+        val dialog = android.app.Dialog(this)
+        deleteConfirmDialog = dialog
+        dialog.setOnDismissListener { if (deleteConfirmDialog === dialog) deleteConfirmDialog = null }
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.parseColor("#1C1C1E"))
+                setStroke(dp(1), Color.parseColor("#26FFFFFF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                dp(290),
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val textPadH = dp(20)
+        val titleView = TextView(this).apply {
+            text = "Delete \"${preset.name}\"?"
+            textSize = 16f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(WHITE)
+            gravity = Gravity.CENTER
+            setPadding(textPadH, dp(20), textPadH, dp(8))
+        }
+        val bodyView = TextView(this).apply {
+            text = "This preset will be deleted forever. This action cannot be undone."
+            textSize = 13f
+            setTextColor(SECONDARY)
+            gravity = Gravity.CENTER
+            setPadding(textPadH, 0, textPadH, dp(18))
+        }
+        val divider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#1FFFFFFF"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1)
+            )
+        }
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val btnCancel = TextView(this).apply {
+            text = "Cancel"
+            textSize = 14f
+            setTextColor(SECONDARY)
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { dialog.dismiss() }
+        }
+        val vDivider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#1FFFFFFF"))
+            layoutParams = LinearLayout.LayoutParams(
+                dp(1),
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        val btnDelete = TextView(this).apply {
+            text = "Delete Forever"
+            textSize = 14f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(RECORD_RED)
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                performPermanentPresetDelete(preset)
+                dialog.dismiss()
+            }
+        }
+        btnRow.addView(btnCancel)
+        btnRow.addView(vDivider)
+        btnRow.addView(btnDelete)
+        card.addView(titleView)
+        card.addView(bodyView)
+        card.addView(divider)
+        card.addView(btnRow)
+        dialog.setContentView(card)
+        dialog.show()
+    }
+
+    private fun performPermanentPresetDelete(preset: CinemaLookParams) {
+        val deletedIndex = presets.indexOfFirst { it.id == preset.id }
+        if (!templateStore.deletePreset(preset.id)) {
+            Toast.makeText(this, "Built-in film stocks cannot be deleted", Toast.LENGTH_SHORT).show()
+            return
+        }
+        presets.clear()
+        presets.addAll(templateStore.loadAll())
+        if (presets.isEmpty()) {
+            exitDeleteMode()
+            return
+        }
+        if (activePreset.id == preset.id) {
+            val fallbackIndex = (deletedIndex - 1).coerceAtLeast(0).coerceAtMost(presets.lastIndex)
+            activePreset = presets[fallbackIndex]
+            undoStack.clear()
+            redoStack.clear()
+            uploadCurrentLut()
+            renderer.setParams(activePreset)
+            updateFormatPill()
+        }
+        presetAdapter.submit(presets, activePreset.id)
+        if (!presetAdapter.hasDeletablePresets()) {
+            exitDeleteMode()
+        }
+        Toast.makeText(this, "Deleted ${preset.name}", Toast.LENGTH_SHORT).show()
+    }
+
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
+                    ::presetAdapter.isInitialized && presetAdapter.isDeleteMode -> {
+                        exitDeleteMode()
+                    }
                     b.formatPopover.visibility == View.VISIBLE || b.overflowDrawer.visibility == View.VISIBLE -> {
                         b.formatPopover.visibility = View.GONE
                         b.overflowDrawer.visibility = View.GONE
@@ -1902,7 +2092,42 @@ class MainActivity : AppCompatActivity() {
         setDockState(DockState.PRESET_EDITOR)
     }
 
+    private fun duplicateActivePreset() {
+        exitDeleteMode()
+        val sourceName = if (dockState == DockState.PRESET_EDITOR) {
+            b.editorPresetName.text?.toString()?.trim().orEmpty().ifBlank { activePreset.name }
+        } else {
+            activePreset.name
+        }
+        val existingIds = presets.map { it.id }.toSet()
+        var dupId = "custom_${java.util.UUID.randomUUID().toString().take(8)}"
+        while (dupId in existingIds) {
+            dupId = "custom_${java.util.UUID.randomUUID().toString().take(8)}"
+        }
+        val dupName = TemplateStore.nextDuplicateName(sourceName, presets.map { it.name })
+        val cloned = activePreset.deepCopy(id = dupId, name = dupName)
+        presets.add(cloned)
+        templateStore.saveAll(presets)
+        activePreset = cloned
+        undoStack.clear()
+        redoStack.clear()
+        uploadCurrentLut()
+        renderer.setParams(activePreset)
+        updateFormatPill()
+        presetAdapter.submit(presets, activePreset.id)
+        b.presetRecycler.scrollToPosition(presets.lastIndex.coerceAtLeast(0))
+        b.overflowDrawer.visibility = View.GONE
+        setDockState(DockState.PRESET_EDITOR)
+        Toast.makeText(this, "Duplicated to ${cloned.name}", Toast.LENGTH_SHORT).show()
+    }
+
     private fun persistActivePreset() {
+        if (dockState == DockState.PRESET_EDITOR) {
+            val typed = b.editorPresetName.text?.toString()?.trim().orEmpty()
+            if (typed.isNotBlank() && typed != activePreset.name) {
+                activePreset = activePreset.copy(name = typed)
+            }
+        }
         val idx = presets.indexOfFirst { it.id == activePreset.id }
         if (idx >= 0) presets[idx] = activePreset else presets.add(activePreset)
         templateStore.saveAll(presets)

@@ -51,6 +51,22 @@ class TemplateStore(context: Context) {
         return stored
     }
 
+    private val builtInIds: Set<String> by lazy {
+        defaultPresets().map { it.id }.toSet()
+    }
+
+    fun isBuiltInId(presetId: String): Boolean = presetId in builtInIds
+
+    fun deletePreset(presetId: String): Boolean {
+        if (isBuiltInId(presetId)) return false
+        val list = loadAll().toMutableList()
+        if (list.size <= 1) return false
+        val removed = list.removeAll { it.id == presetId }
+        if (!removed) return false
+        saveAll(list)
+        return true
+    }
+
     fun saveAll(presets: List<CinemaLookParams>) {
         val arr = JSONArray()
         presets.forEach { arr.put(toJson(it)) }
@@ -172,12 +188,85 @@ class TemplateStore(context: Context) {
             gateWeave = 0.08f,
             flicker = 0.06f,
             aspectGate = AspectGate.ACADEMY_1_85
+        ),
+        CinemaLookParams(
+            id = "35mm_pierce",
+            name = "35mm Pierce",
+            iconKey = "cinema",
+            accentHex = "#E85D2A",
+            lutId = "matinee_35",
+            intensity = 0.58f,
+            exposureEv = 0.0f,
+            warmth = 0.06f,
+            tint = 0.01f,
+            contrast = 0.16f,
+            highlights = -0.08f,
+            shadows = -0.04f,
+            whites = 0.04f,
+            blacks = -0.10f,
+            clarity = 0.14f,
+            dehaze = 0.05f,
+            highlightRolloff = 0.48f,
+            lumaCurve = listOf(
+                CurvePoint(0.00f, 0.02f),
+                CurvePoint(0.22f, 0.19f),
+                CurvePoint(0.52f, 0.52f),
+                CurvePoint(0.80f, 0.83f),
+                CurvePoint(1.00f, 0.97f)
+            ),
+            colorDensity = 0.52f,
+            vibrance = 0.10f,
+            saturation = 0.04f,
+            shadowHue = 192f,
+            shadowSat = 0.14f,
+            highlightHue = 38f,
+            highlightSat = 0.12f,
+            splitBalance = 0.08f,
+            hslBands = listOf(
+                HslAdjustment(hue = -4f / 30f, saturation = 0.08f, luminance = -0.10f),
+                HslAdjustment(hue = -2f / 30f, saturation = 0.04f, luminance = -0.04f),
+                HslAdjustment(hue = -6f / 30f, saturation = 0.06f, luminance = -0.02f),
+                HslAdjustment(hue = 8f / 30f, saturation = -0.06f, luminance = -0.08f),
+                HslAdjustment(hue = 4f / 30f, saturation = 0.06f, luminance = -0.08f),
+                HslAdjustment(hue = -6f / 30f, saturation = -0.08f, luminance = -0.10f),
+                HslAdjustment(),
+                HslAdjustment()
+            ),
+            halation = 0.36f,
+            bloom = 0.16f,
+            grain = 0.28f,
+            grainSize = 0.18f,
+            grainSoftness = 0.50f,
+            grainColor = 0.32f,
+            fade = 0.05f,
+            vignette = 0.22f,
+            sharpen = 0.08f,
+            lensSoftness = 0.12f,
+            chromaAberration = 0.08f,
+            gateWeave = 0.06f,
+            flicker = 0.04f,
+            aspectGate = AspectGate.ACADEMY_1_85
         )
     )
 
     companion object {
         private const val KEY_SEED_VERSION = "preset_seed_version"
-        private const val CURRENT_SEED_VERSION = 6
+        private const val CURRENT_SEED_VERSION = 7
+        private val COPY_SUFFIX_REGEX = Regex("\\s+Copy(?:\\s+\\d+)?$", RegexOption.IGNORE_CASE)
+
+        fun nextDuplicateName(baseName: String, existingNames: Collection<String>): String {
+            val trimmed = baseName.trim().ifBlank { "Preset" }
+            val root = trimmed.replace(COPY_SUFFIX_REGEX, "").ifBlank { trimmed }
+            val taken = existingNames.map { it.trim().lowercase() }.toSet()
+            val first = "$root Copy"
+            if (first.lowercase() !in taken) return first
+            var n = 2
+            while (true) {
+                val candidate = "$root Copy $n"
+                if (candidate.lowercase() !in taken) return candidate
+                n++
+            }
+        }
 
         fun toJson(p: CinemaLookParams): JSONObject = JSONObject().apply {
             put("schema", 2)
@@ -303,9 +392,9 @@ class TemplateStore(context: Context) {
             val rawContrast = o.optDouble("contrast", if (fromPhosLit) 1.0 else 0.0).toFloat()
             val rawSat = o.optDouble("saturation", if (fromPhosLit) 1.0 else 0.0).toFloat()
             val rawGrainSize = o.optDouble("grainSize", if (fromPhosLit) 1.0 else 0.5).toFloat()
-            val effContrast = if (fromPhosLit) ((rawContrast - 1.0f) / 0.55f).coerceIn(-1f, 1f) else rawContrast
+            val effContrast = if (fromPhosLit) (rawContrast - 1.0f).coerceIn(-1f, 1f) else rawContrast
             val effSat = if (fromPhosLit) (rawSat - 1.0f).coerceIn(-1f, 1f) else rawSat
-            val effGrainSize = if (fromPhosLit) (rawGrainSize / 2.0f).coerceIn(0f, 1f) else rawGrainSize
+            val effGrainSize = if (fromPhosLit) ((rawGrainSize - 0.5f) / 2.0f).coerceIn(0f, 1f) else rawGrainSize
 
             val hslArr = o.optJSONArray("hslBands")
             val flatHue = o.optJSONArray("hslHue")
@@ -396,7 +485,7 @@ class TemplateStore(context: Context) {
                 lightLeakSpeed = o.optDouble("lightLeakSpeed", 0.4).toFloat(),
                 lightLeakEdge = leakEdge,
                 lightLeakTone = leakTone
-            )
+            ).sanitized()
         }
 
         private fun curveToJson(points: List<CurvePoint>): JSONArray = JSONArray().apply {
@@ -412,17 +501,21 @@ class TemplateStore(context: Context) {
                 for (i in 0 until arr.length()) {
                     val p = arr.optJSONArray(i) ?: continue
                     if (p.length() >= 2) {
-                        list.add(CurvePoint(p.optDouble(0).toFloat(), p.optDouble(1).toFloat()))
+                        val x = p.optDouble(0).toFloat()
+                        val y = p.optDouble(1).toFloat()
+                        if (x.isFinite() && y.isFinite()) list.add(CurvePoint(x, y))
                     }
                 }
             } else if (arr.length() >= 4 && arr.length() % 2 == 0) {
                 var i = 0
                 while (i + 1 < arr.length()) {
-                    list.add(CurvePoint(arr.optDouble(i).toFloat(), arr.optDouble(i + 1).toFloat()))
+                    val x = arr.optDouble(i).toFloat()
+                    val y = arr.optDouble(i + 1).toFloat()
+                    if (x.isFinite() && y.isFinite()) list.add(CurvePoint(x, y))
                     i += 2
                 }
             }
-            return if (list.size >= 2) list else CinemaLookParams.DEFAULT_CURVE
+            return if (list.size >= 2) CinemaLookParams.sanitizeCurve(list) else CinemaLookParams.DEFAULT_CURVE
         }
     }
 }

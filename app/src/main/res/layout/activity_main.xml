@@ -96,6 +96,22 @@
             app:layout_constraintEnd_toEndOf="@id/viewfinderSurface"
             app:layout_constraintStart_toStartOf="@id/viewfinderSurface" />
 
+        <!-- Frosted circular front/rear camera flip button aligned with lensCapsule -->
+        <ImageButton
+            android:id="@+id/btnFlipCamera"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:layout_marginEnd="14dp"
+            android:layout_marginBottom="10dp"
+            android:background="@drawable/bg_flip_button"
+            android:contentDescription="Flip camera"
+            android:elevation="6dp"
+            android:scaleType="center"
+            android:src="@drawable/ic_flip_camera"
+            android:visibility="gone"
+            app:layout_constraintBottom_toBottomOf="@id/viewfinderSurface"
+            app:layout_constraintEnd_toEndOf="@id/viewfinderSurface" />
+
     </androidx.constraintlayout.widget.ConstraintLayout>
 
     <!-- Ultra-clean 3-zone Top Telemetry Bar -->
@@ -535,6 +551,8 @@
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:background="@color/surface_capsule"
+        android:clipChildren="false"
+        android:clipToPadding="false"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent">
@@ -544,6 +562,8 @@
             android:id="@+id/cameraDeck"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:clipChildren="false"
+            android:clipToPadding="false"
             android:orientation="vertical"
             android:paddingTop="10dp"
             android:paddingBottom="18dp">
@@ -551,7 +571,8 @@
             <androidx.recyclerview.widget.RecyclerView
                 android:id="@+id/presetRecycler"
                 android:layout_width="match_parent"
-                android:layout_height="76dp"
+                android:layout_height="82dp"
+                android:clipChildren="false"
                 android:clipToPadding="false"
                 android:paddingStart="12dp"
                 android:paddingEnd="12dp" />
@@ -635,12 +656,22 @@
                     android:textSize="13sp" />
 
                 <TextView
+                    android:id="@+id/btnEditorDuplicate"
+                    style="@style/ReelLits.CapsulePill"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:minWidth="44dp"
+                    android:layout_marginStart="4dp"
+                    android:contentDescription="Duplicate preset"
+                    android:text="⧉" />
+
+                <TextView
                     android:id="@+id/btnUndo"
                     style="@style/ReelLits.CapsulePill"
                     android:layout_width="wrap_content"
                     android:layout_height="44dp"
                     android:minWidth="44dp"
-                    android:layout_marginStart="6dp"
+                    android:layout_marginStart="2dp"
                     android:text="↺" />
 
                 <TextView

@@ -310,6 +310,7 @@ class ExposureScrubberView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (stops.isEmpty() || positions.isEmpty() || !event.x.isFinite()) return false
         gestureDetector.onTouchEvent(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
