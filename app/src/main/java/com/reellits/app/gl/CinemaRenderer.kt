@@ -175,8 +175,20 @@ class CinemaRenderer(
     private var uBeforeAfter = -1
     private var uCompareSplitX = -1
     private var uMirrorX = -1
-    private var uFrameIndex = -1
+    private var uGrainFineTex = -1
+    private var uGrainCloudTex = -1
+    private var uGrainOffset0 = -1
+    private var uGrainOffset1 = -1
+    private var uGrainOffset2 = -1
+    private var grainFineTexId = 0
+    private var grainCloudTexId = 0
     private var cameraFrameIndex = 0
+    private var grainOff0X = 0f
+    private var grainOff0Y = 0f
+    private var grainOff1X = 0f
+    private var grainOff1Y = 0f
+    private var grainOff2X = 0f
+    private var grainOff2Y = 0f
 
     // Pre-allocated scratch buffers (never allocated in onDrawFrame)
     private val stMatrix = FloatArray(16)
@@ -439,9 +451,9 @@ class CinemaRenderer(
         GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, 8)
         GLES30.glBindVertexArray(0)
 
-        // External OES camera texture
-        val tex = IntArray(3)
-        GLES30.glGenTextures(3, tex, 0)
+        // External OES camera texture + LUT + Curve + dual seamless 256x256 grain tiles
+        val tex = IntArray(5)
+        GLES30.glGenTextures(5, tex, 0)
         oesTextureId = tex[0]
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
@@ -465,6 +477,11 @@ class CinemaRenderer(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        // Seamless 256x256 RGBA8 grain textures (fine dust + 2-pass Gaussian clouds)
+        grainFineTexId = tex[3]
+        grainCloudTexId = tex[4]
+        uploadProceduralGrainTextures()
 
         // ALWAYS upload 3D LUT and 256x1 RGBA Tone Curve on every new EGLContext
         // (prevents uninitialized curve texture returning (0,0,0,1) -> solid blue screen).
@@ -569,7 +586,11 @@ class CinemaRenderer(
         uBeforeAfter = loc(compositeProgram, "uBeforeAfter")
         uCompareSplitX = loc(compositeProgram, "uCompareSplitX")
         uMirrorX = loc(compositeProgram, "uMirrorX")
-        uFrameIndex = loc(compositeProgram, "uFrameIndex")
+        uGrainFineTex = loc(compositeProgram, "uGrainFineTex")
+        uGrainCloudTex = loc(compositeProgram, "uGrainCloudTex")
+        uGrainOffset0 = loc(compositeProgram, "uGrainOffset0")
+        uGrainOffset1 = loc(compositeProgram, "uGrainOffset1")
+        uGrainOffset2 = loc(compositeProgram, "uGrainOffset2")
     }
 
     private fun renderFrame() {
@@ -584,6 +605,7 @@ class CinemaRenderer(
             st.getTransformMatrix(stMatrix)
             lastTexUpdateNs = nowNs
             cameraFrameIndex++
+            updateGrainOffsetsForFrame(cameraFrameIndex)
             // Deterministic capture-clock seed: each ingested reel frame advances
             // the shader time by exactly one frame period instead of wall-clock
             // elapsed time. Flicker/grain/light-leak step identically between the
@@ -811,6 +833,14 @@ class CinemaRenderer(
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, curveTextureId)
         GLES30.glUniform1i(uCurveTex, 3)
 
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE5)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, grainFineTexId)
+        GLES30.glUniform1i(uGrainFineTex, 5)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE6)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, grainCloudTexId)
+        GLES30.glUniform1i(uGrainCloudTex, 6)
+
         GLES30.glUniformMatrix4fv(uStMatrix, 1, false, stMatrix, 0)
         GLES30.glUniform1f(uTime, timeSec)
         // Fixed virtual-frame texel basis: 4K encodes must not sample sharpen
@@ -864,7 +894,6 @@ class CinemaRenderer(
         val effBeforeAfter = if (isEncoderPass) 0f else beforeAfter
         val effCompareSplitX = if (isEncoderPass) -1f else compareSplitX
         GLES30.glUniform1f(uMirrorX, if (!isEncoderPass && mirrorXFlag.get()) 1f else 0f)
-        if (uFrameIndex != -1) GLES30.glUniform1i(uFrameIndex, cameraFrameIndex)
         bindLookUniforms(params, timeSec, effZebra, effBeforeAfter, effCompareSplitX)
 
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
@@ -940,6 +969,9 @@ class CinemaRenderer(
         GLES30.glUniform1f(uGrainSize, params.grainSize)
         GLES30.glUniform1f(uGrainSoftness, params.grainSoftness.coerceIn(0f, 1f))
         GLES30.glUniform1f(uGrainColor, params.grainColor.coerceIn(0f, 1f))
+        GLES30.glUniform2f(uGrainOffset0, grainOff0X, grainOff0Y)
+        GLES30.glUniform2f(uGrainOffset1, grainOff1X, grainOff1Y)
+        GLES30.glUniform2f(uGrainOffset2, grainOff2X, grainOff2Y)
         GLES30.glUniform1f(uColorGrain, params.colorGrain)
         GLES30.glUniform1f(uLightLeak, params.lightLeak)
         GLES30.glUniform1f(uFade, params.fade)
@@ -1326,6 +1358,135 @@ class CinemaRenderer(
         }
     }
 
+    private fun hashFrameUnit(frame: Int, salt: Int): Float {
+        var h = frame xor salt
+        h = (h xor (h ushr 16)) * 0x7FEB352D
+        h = (h xor (h ushr 15)) * 0x846CA68B.toInt()
+        h = h xor (h ushr 16)
+        return ((h ushr 8) and 0x00FFFFFF) / 16_777_216f
+    }
+
+    private fun updateGrainOffsetsForFrame(frame: Int) {
+        grainOff0X = hashFrameUnit(frame, 0x517CC1B7)
+        grainOff0Y = hashFrameUnit(frame, 0x9E3779B9.toInt())
+        grainOff1X = hashFrameUnit(frame, 0x85EBCA6B.toInt())
+        grainOff1Y = hashFrameUnit(frame, 0xC2B2AE35.toInt())
+        grainOff2X = hashFrameUnit(frame, 0x27D4EB2D)
+        grainOff2Y = hashFrameUnit(frame, 0x165667B1)
+    }
+
+    private fun uploadProceduralGrainTextures() {
+        val size = 256
+        val count = size * size
+        val rgba = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder())
+
+        // Fixed deterministic PCG32 PRNG (identical grain across sessions)
+        var pcgState = 0x853C49E6748FEA9BUL
+        val pcgInc = 0xDA3E39CB94B95BDBUL
+        fun nextUnit(): Float {
+            val old = pcgState
+            pcgState = old * 6364136223846793005UL + pcgInc
+            val xorshifted = (((old shr 18) xor old) shr 27).toUInt()
+            val rot = (old shr 59).toInt()
+            val res = (xorshifted shr rot) or (xorshifted shl ((-rot) and 31))
+            return (res shr 8).toFloat() / 16_777_216f
+        }
+        fun nextTpdf(): Float = nextUnit() + nextUnit() - 1f
+
+        // 1) Fine silver-halide dust (3 uncorrelated TPDF channels, std ~ 0.22)
+        rgba.position(0)
+        for (i in 0 until count) {
+            for (c in 0 until 3) {
+                val v = (128f + nextTpdf() * 0.5389f * 255f).toInt().coerceIn(0, 255)
+                rgba.put(v.toByte())
+            }
+            rgba.put(255.toByte())
+        }
+        rgba.position(0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, grainFineTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, size, size, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, rgba
+        )
+
+        // 2) Seamless 2-pass wrapping 5-tap Gaussian dye clouds [1,4,6,4,1]/16
+        val channels = Array(3) { FloatArray(count) { nextTpdf() } }
+        val scratch = FloatArray(count)
+        val mask = size - 1
+        for (ch in channels) {
+            repeat(2) {
+                // Horizontal wrapping pass
+                for (y in 0 until size) {
+                    val row = y * size
+                    for (x in 0 until size) {
+                        scratch[row + x] = (
+                            ch[row + ((x - 2) and mask)] +
+                                4f * ch[row + ((x - 1) and mask)] +
+                                6f * ch[row + x] +
+                                4f * ch[row + ((x + 1) and mask)] +
+                                ch[row + ((x + 2) and mask)]
+                            ) * (1f / 16f)
+                    }
+                }
+                // Vertical wrapping pass
+                for (y in 0 until size) {
+                    val rM2 = ((y - 2) and mask) * size
+                    val rM1 = ((y - 1) and mask) * size
+                    val r0 = y * size
+                    val rP1 = ((y + 1) and mask) * size
+                    val rP2 = ((y + 2) and mask) * size
+                    for (x in 0 until size) {
+                        ch[r0 + x] = (
+                            scratch[rM2 + x] +
+                                4f * scratch[rM1 + x] +
+                                6f * scratch[r0 + x] +
+                                4f * scratch[rP1 + x] +
+                                scratch[rP2 + x]
+                            ) * (1f / 16f)
+                    }
+                }
+            }
+            // Re-normalize to zero mean and RMS std = 0.22
+            var sum = 0.0
+            for (v in ch) sum += v
+            val mean = (sum / count).toFloat()
+            var sq = 0.0
+            for (i in 0 until count) {
+                val d = ch[i] - mean
+                ch[i] = d
+                sq += d * d
+            }
+            val std = kotlin.math.sqrt(sq / count).toFloat().coerceAtLeast(1e-5f)
+            val gain = 0.22f / std
+            for (i in 0 until count) ch[i] *= gain
+        }
+
+        rgba.position(0)
+        for (i in 0 until count) {
+            for (c in 0 until 3) {
+                val v = (128f + channels[c][i] * 255f).toInt().coerceIn(0, 255)
+                rgba.put(v.toByte())
+            }
+            rgba.put(255.toByte())
+        }
+        rgba.position(0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, grainCloudTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, size, size, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, rgba
+        )
+    }
+
     private fun releaseAll() {
         detachEncoderSurfaceInternal()
         deleteBlurFbos()
@@ -1333,8 +1494,13 @@ class CinemaRenderer(
         surfaceTexture?.release()
         surfaceTexture = null
         if (oesTextureId != 0) {
-            GLES30.glDeleteTextures(3, intArrayOf(oesTextureId, lutTextureId, curveTextureId), 0)
+            GLES30.glDeleteTextures(
+                5,
+                intArrayOf(oesTextureId, lutTextureId, curveTextureId, grainFineTexId, grainCloudTexId),
+                0
+            )
             oesTextureId = 0; lutTextureId = 0; curveTextureId = 0
+            grainFineTexId = 0; grainCloudTexId = 0
         }
         if (meterProgram != 0) { GLES30.glDeleteProgram(meterProgram); meterProgram = 0 }
         if (blurProgram != 0) { GLES30.glDeleteProgram(blurProgram); blurProgram = 0 }
@@ -1564,7 +1730,11 @@ uniform float uShowZebra;
 uniform float uBeforeAfter;
 uniform float uCompareSplitX;
 uniform float uMirrorX;
-uniform int uFrameIndex;
+uniform sampler2D uGrainFineTex;
+uniform sampler2D uGrainCloudTex;
+uniform vec2 uGrainOffset0;
+uniform vec2 uGrainOffset1;
+uniform vec2 uGrainOffset2;
 
 float curveCoord(float v) {
     // Texel-center u for the 256x1 ramp (phosLit parity): texel i centers
@@ -1756,65 +1926,6 @@ float printHash21(vec2 p) {
     q.y += q.x * 1664525u;
     q = q ^ (q >> 16u);
     return float(q.x & 0x00FFFFFFu) * (1.0 / 16777216.0);
-}
-
-// True 32-bit highp 3D PCG hash -> [0.0, 1.0): the integer frame counter is the
-// third hash dimension, so there is no float-offset precision drift and no
-// repeating stripe pattern.
-float printHash31(highp ivec2 p, highp uint frame) {
-    highp uvec3 q = uvec3(uint(p.x + 131072), uint(p.y + 131072), frame);
-    q = q * 1664525u + 1013904223u;
-    q.x += q.y * q.z;
-    q.y += q.z * q.x;
-    q.z += q.x * q.y;
-    q ^= q >> 16u;
-    q.x += q.y * q.z;
-    q.y += q.z * q.x;
-    q.z += q.x * q.y;
-    return float(q.x & 0x00FFFFFFu) * (1.0 / 16777216.0);
-}
-
-// Triangular-lattice 2D Simplex value noise (no horizontal/vertical grid axes)
-float printSimplexGrain(vec2 p, highp uint frame) {
-    const float K1 = 0.366025404; // (sqrt(3) - 1) / 2
-    const float K2 = 0.211324865; // (3 - sqrt(3)) / 6
-    vec2 i = floor(p + (p.x + p.y) * K1);
-    vec2 a = p - i + (i.x + i.y) * K2;
-    vec2 o = (a.x > a.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
-    vec2 b = a - o + K2;
-    vec2 c = a - 1.0 + 2.0 * K2;
-
-    vec3 h = max(0.5 - vec3(dot(a, a), dot(b, b), dot(c, c)), 0.0);
-    vec3 w = h * h * h * h;
-
-    highp ivec2 ii = ivec2(i);
-    highp ivec2 io = ivec2(o);
-    float n0 = printHash31(ii, frame) - 0.5;
-    float n1 = printHash31(ii + io, frame) - 0.5;
-    float n2 = printHash31(ii + ivec2(1, 1), frame) - 0.5;
-
-    // Normalized to ~[-0.5, 0.5] zero-mean organic dye cloud
-    return dot(w, vec3(n0, n1, n2)) * 28.0;
-}
-
-// Organic film grain sampler: blends native pixel triangular-PDF white noise
-// (1 sample = 1 pixel, zero moiré) with two non-axis-aligned triangular-lattice
-// octaves (rotated 23 deg / 61 deg).
-float printDyeCloudSample(vec2 gUv, vec2 fragPx, highp uint frame, float sizeNorm, float softness) {
-    // 1:1 native pixel triangular-PDF white noise (impossible to moiré)
-    highp ivec2 px = ivec2(floor(fragPx));
-    float fine = (printHash31(px, frame) + printHash31(px + ivec2(37, 91), frame ^ 0x9E3779B9u) - 1.0) * 0.55;
-
-    // Rotate both simplex octaves by irrational angles (23 deg and 61 deg)
-    const mat2 ROT1 = mat2(0.9205, -0.3907, 0.3907, 0.9205);
-    const mat2 ROT2 = mat2(0.4848, -0.8746, 0.8746, 0.4848);
-    float cloud1 = printSimplexGrain(ROT1 * gUv, frame);
-    float cloud2 = printSimplexGrain((ROT2 * gUv) * 0.53 + vec2(13.7, 29.1), frame ^ 0x85EBCA6Bu);
-    float clouds = (0.65 * cloud1 + 0.35 * cloud2) * 1.15;
-
-    // Fine grain dominates when both size & softness are low; organic clouds take over smoothly
-    float cloudMix = clamp(max(softness, smoothstep(0.05, 0.45, sizeNorm)), 0.0, 1.0);
-    return mix(fine, clouds, cloudMix);
 }
 
 void main() {
@@ -2179,46 +2290,44 @@ void main() {
     // 5. Film Finish & Temporal Flicker (highlight shoulder moved pre-LUT above)
 
     if (uGrain > 0.001) {
-        // Explicit 32-bit integer frame seed driven once per camera frame:
-        // identical across viewfinder and encoder, zero mediump float drift.
-        highp uint gFrame = uint(uFrameIndex);
         // Aspect-neutral virtual grain coordinates: portrait base 540x960,
         // coarsening smoothly from fine dust to 8mm/16mm clumps with Grain Size.
         float cellScale = mix(1.0, 4.0, clamp(uGrainSize, 0.0, 1.0));
         vec2 gUv = (uv * vec2(540.0, 960.0)) / cellScale;
-        float gLuma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
-        float gNoiseL = printDyeCloudSample(gUv, gl_FragCoord.xy, gFrame, uGrainSize, uGrainSoftness);
-        vec3 dyeNoise = vec3(gNoiseL);
-        if (uGrainColor > 0.001) {
-            // 3-layer CMY dye: uncorrelated R/G layers via distinct frame salts
-            // and sub-cell UV offsets (B layer reuses the luma layer sample).
-            float nR = printDyeCloudSample(gUv + vec2(0.37, -0.29), gl_FragCoord.xy, gFrame ^ 0x27D4EB2Du, uGrainSize, uGrainSoftness);
-            float nG = printDyeCloudSample(gUv + vec2(-0.31, 0.41), gl_FragCoord.xy, gFrame ^ 0x165667B1u, uGrainSize, uGrainSoftness);
-            float nB = gNoiseL;
-            float nL = (nR + nG + nB) * 0.33333;
-            dyeNoise = mix(vec3(nL), vec3(nR, nG, nB), uGrainColor * 0.65);
+        const mat2 G_ROT1 = mat2(0.9205, -0.3907, 0.3907, 0.9205);
+        const mat2 G_ROT2 = mat2(0.4848, -0.8746, 0.8746, 0.4848);
+        vec2 tileUv = gUv * (1.0 / 256.0);
+
+        // Tap 1: Fine silver-halide dust (all 3 RGB dye layers in ONE hardware fetch)
+        vec3 fineRgb = texture(uGrainFineTex, G_ROT1 * tileUv + uGrainOffset0).rgb - 0.5;
+
+        float cloudMix = clamp(max(uGrainSoftness, smoothstep(0.05, 0.45, uGrainSize)), 0.0, 1.0);
+        vec3 grainRgb = fineRgb;
+        if (cloudMix > 0.001) {
+            // Tap 2 & 3: Two-octave non-axis-aligned organic dye clouds (all 3 RGB channels per fetch)
+            vec3 c1 = texture(uGrainCloudTex, G_ROT1 * tileUv + uGrainOffset1).rgb - 0.5;
+            vec3 c2 = texture(uGrainCloudTex, (G_ROT2 * tileUv) * 0.53 + uGrainOffset2).rgb - 0.5;
+            vec3 cloudsRgb = (0.65 * c1 + 0.35 * c2) * 1.30;
+            grainRgb = mix(fineRgb, cloudsRgb, cloudMix);
         }
-        // Midtone bell weighting (unchanged) and amplitude blended from the
-        // original 0.42 monochrome grain to 0.22 soft dye-cloud grain so there
-        // is no perceived-strength jump at softness/color 0.0 -> 0.01.
+
+        // Monochrome vs 3-layer CMY chromatic grain (ZERO extra texture lookups!)
+        float grainLuma = dot(grainRgb, vec3(0.333333));
+        vec3 dyeNoise = mix(vec3(grainLuma), grainRgb, clamp(uGrainColor, 0.0, 1.0) * 0.65);
+
+        float gLuma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
         float grainWeight = mix(0.25 + 3.0 * gLuma * (1.0 - gLuma), 4.0 * gLuma * (1.0 - gLuma), uGrainSoftness);
         float grainAmp = mix(0.48, 0.28, clamp(max(uGrainSoftness, uGrainColor), 0.0, 1.0));
         col = clamp(col + dyeNoise * (uGrain * grainAmp) * grainWeight, 0.0, 1.0);
     }
-    // phosLit stage 5b: RGB dye-cloud grain (per-channel silver-halide speckle,
-    // blue layer coarsest / green finest), clustered in midtones + shadows like
-    // a scanned color negative instead of uniform monochrome static.
+    // phosLit stage 5b: RGB dye-cloud grain (1 cached texture fetch)
     if (uColorGrain > 0.001) {
         float cgScale = mix(1.0, 3.2, clamp(uGrainSize, 0.0, 1.0));
-        vec2 dyeCell = floor(surfUv * (820.0 / cgScale));
-        highp ivec2 dCellI = ivec2(dyeCell);
-        highp uint dFrame = uint(uFrameIndex);
-        float nr = printHash31(dCellI, dFrame ^ 0x517CC1B7u) - 0.5;
-        float ng = printHash31(dCellI + ivec2(31, 11), dFrame ^ 0x9E3779B9u) - 0.5;
-        float nb = printHash31(dCellI + ivec2(57, 91), dFrame ^ 0x85EBCA6Bu) - 0.5;
+        vec2 cgUv = (surfUv * (820.0 / cgScale)) * (1.0 / 256.0);
+        vec3 cgn = texture(uGrainFineTex, cgUv + uGrainOffset2).rgb - 0.5;
         float dyeLuma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
         float dyeWeight = 0.30 + 2.0 * dyeLuma * (1.0 - dyeLuma) + 0.55 * (1.0 - dyeLuma);
-        col += vec3(nr, ng * 0.55, nb * (1.25 + (1.0 - dyeLuma) * 0.5))
+        col += vec3(cgn.r, cgn.g * 0.55, cgn.b * (1.25 + (1.0 - dyeLuma) * 0.5))
             * uColorGrain * dyeWeight * 0.30;
     }
 
@@ -2277,10 +2386,8 @@ void main() {
     // the graded path (uBeforeAfter < 0.5) and BEFORE the Aspect Gate so pure
     // #000000 gate bars stay exact 0, 0, 0.
     if (uBeforeAfter < 0.5) {
-        highp ivec2 dPx = ivec2(floor(gl_FragCoord.xy));
-        highp uint dFrm = uint(uFrameIndex);
-        float d1 = printHash31(dPx, dFrm ^ 0x517CC1B7u);
-        float d2 = printHash31(dPx + ivec2(17, 31), dFrm ^ 0x9E3779B9u);
+        float d1 = printHash21(gl_FragCoord.xy + uGrainOffset0 * 4096.0);
+        float d2 = printHash21(gl_FragCoord.xy + uGrainOffset1 * 4096.0 + vec2(17.3, 31.7));
         float tpdf = (d1 + d2 - 1.0) / 255.0;
         col = clamp(col + vec3(tpdf), 0.0, 1.0);
     }
