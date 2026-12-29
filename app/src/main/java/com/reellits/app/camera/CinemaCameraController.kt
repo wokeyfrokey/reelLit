@@ -43,7 +43,24 @@ class CinemaCameraController(
             EIS -> OIS
         }
 
+        fun videoStabilizationKey(
+            supportsEis: Boolean,
+            supportsPreviewEis: Boolean,
+            sdkInt: Int
+        ): Int = when (this) {
+            OIS, OFF -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            EIS -> when {
+                sdkInt >= 33 && supportsPreviewEis ->
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                supportsEis -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                else -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            }
+        }
+
         companion object {
+            fun requiresSessionRebuild(from: StabilizationMode, to: StabilizationMode): Boolean =
+                (from == EIS) != (to == EIS)
+
             fun effectiveFor(
                 preferred: StabilizationMode,
                 supportsOis: Boolean,
@@ -97,6 +114,7 @@ class CinemaCameraController(
     @Volatile private var supportsOis: Boolean = false
     @Volatile private var supportsEis: Boolean = false
     @Volatile private var supportsPreviewEis: Boolean = false
+    @Volatile private var availableStreamSizes: List<Size> = emptyList()
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
 
@@ -269,11 +287,25 @@ class CinemaCameraController(
                 }
             }
         }
+        var rebuildFor4k = false
+        if (config.use4k && !lens.supports4k) {
+            configRef.updateAndGet { prev ->
+                if (prev.use4k && !lens.supports4k) {
+                    rebuildFor4k = true
+                    prev.copy(use4k = false)
+                } else prev
+            }
+        }
         handler?.post {
+            val prevEffective = effectiveStabilizationMode()
             loadStabilizationCapabilities(lens.physicalCameraId ?: lens.logicalCameraId)
-            listener.onStabilizationChanged(effectiveStabilizationMode())
+            val nextEffective = effectiveStabilizationMode()
+            listener.onStabilizationChanged(nextEffective)
+            val rebuildForStab = StabilizationMode.requiresSessionRebuild(prevEffective, nextEffective)
             if (lens.logicalCameraId != logicalCameraId) {
                 openCameraInternal(lens.logicalCameraId)
+            } else if (rebuildFor4k || rebuildForStab) {
+                recreateSession()
             } else {
                 updateRepeatingRequest()
             }
@@ -443,7 +475,7 @@ class CinemaCameraController(
         }
     }
 
-    fun activeSize(): Size = if (config.use4k) Size(3840, 2160) else Size(1920, 1080)
+    fun activeSize(): Size = selectStreamSize(config.use4k, availableStreamSizes)
     fun currentConfig(): Config = config
     fun sensorOrientationDeg(): Int = sensorOrientation
 
@@ -467,6 +499,8 @@ class CinemaCameraController(
                 CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
             else -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
         }
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        availableStreamSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
         loadStabilizationCapabilities(cameraId)
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.let { evStepSize = it.toFloat() }
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.let { evRange = it }
@@ -733,6 +767,17 @@ class CinemaCameraController(
             applyBaseSettings(sessionReq)
             sessionConfig.sessionParameters = sessionReq.build()
         }
+        val lens = lenses.getOrNull(activeLensIndex)
+        val fps = config.targetFps.coerceIn(24, 60)
+        val targetVideoSize = if (config.use4k) Size(3840, 2160) else Size(1920, 1080)
+        android.util.Log.i(
+            "CinemaCamera",
+            "Session config: lensId=${lens?.physicalCameraId ?: lens?.logicalCameraId ?: logicalCameraId} " +
+                "stabilization=${effectiveStabilizationMode().label} " +
+                "streamSize=${size.width}x${size.height} " +
+                "targetVideoSize=${targetVideoSize.width}x${targetVideoSize.height} " +
+                "zoomRatio=${lens?.zoomRatio ?: 1.0f} fpsRange=[$fps,$fps]"
+        )
         runCatching { device.createCaptureSession(sessionConfig) }
             .onFailure { listener.onError("Session error: ${it.message}") }
     }
@@ -765,43 +810,20 @@ class CinemaCameraController(
             if (aeAfLocked) CaptureRequest.CONTROL_AF_MODE_AUTO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
         )
         builder.set(CaptureRequest.CONTROL_AE_LOCK, aeAfLocked)
-        when (effectiveStabilizationMode()) {
-            StabilizationMode.OIS -> {
-                builder.set(
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-                )
-                builder.set(
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+        val effStab = effectiveStabilizationMode()
+        builder.set(
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+            effStab.videoStabilizationKey(supportsEis, supportsPreviewEis, android.os.Build.VERSION.SDK_INT)
+        )
+        builder.set(
+            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+            when (effStab) {
+                StabilizationMode.OFF -> CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                StabilizationMode.OIS, StabilizationMode.EIS ->
                     if (supportsOis) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
                     else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
-                )
             }
-            StabilizationMode.OFF -> {
-                builder.set(
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-                )
-                builder.set(
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
-                )
-            }
-            StabilizationMode.EIS -> {
-                val vsMode = when {
-                    supportsPreviewEis && android.os.Build.VERSION.SDK_INT >= 33 ->
-                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
-                    supportsEis -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
-                    else -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-                }
-                builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, vsMode)
-                builder.set(
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                    if (supportsOis) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                    else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
-                )
-            }
-        }
+        )
 
         val lens = lenses.getOrNull(activeLensIndex)
         if (lens != null) {
@@ -961,6 +983,24 @@ class CinemaCameraController(
                 semiAutoExposureNs = nextExp
                 updateRepeatingRequest()
             }
+        }
+    }
+
+    companion object {
+        fun selectStreamDimensions(use4k: Boolean, available: List<Pair<Int, Int>>): Pair<Int, Int> {
+            val target = if (use4k) 3840 to 2160 else 1920 to 1080
+            if (available.isEmpty()) return target
+            if (target in available) return target
+            if (use4k && (1920 to 1080) in available) return 1920 to 1080
+            return available
+                .filter { (w, h) -> h > 0 && kotlin.math.abs(w.toFloat() / h.toFloat() - 16f / 9f) < 0.05f }
+                .maxByOrNull { (w, h) -> w.toLong() * h.toLong() }
+                ?: target
+        }
+
+        fun selectStreamSize(use4k: Boolean, available: List<Size>): Size {
+            val (w, h) = selectStreamDimensions(use4k, available.map { it.width to it.height })
+            return Size(w, h)
         }
     }
 }

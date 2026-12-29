@@ -218,4 +218,32 @@ class ReelLitStabilityReleaseTest {
         assertEquals(70_000_000, com.reellits.app.video.FilmVideoRecorder.computeBitrate(2160, 3840, 30))
         assertEquals(100_000_000, com.reellits.app.video.FilmVideoRecorder.computeBitrate(3840, 2160, 60))
     }
+
+    @Test
+    fun fullResUncroppedStabilizationAndStreamSizeContract() {
+        val ois = com.reellits.app.camera.CinemaCameraController.StabilizationMode.OIS
+        val off = com.reellits.app.camera.CinemaCameraController.StabilizationMode.OFF
+        val eis = com.reellits.app.camera.CinemaCameraController.StabilizationMode.EIS
+        assertEquals(
+            0, // CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            ois.videoStabilizationKey(supportsEis = true, supportsPreviewEis = true, sdkInt = 34)
+        )
+        assertEquals(
+            0, // CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            off.videoStabilizationKey(supportsEis = true, supportsPreviewEis = true, sdkInt = 34)
+        )
+        assertTrue(com.reellits.app.camera.CinemaCameraController.StabilizationMode.requiresSessionRebuild(eis, ois))
+        assertTrue(com.reellits.app.camera.CinemaCameraController.StabilizationMode.requiresSessionRebuild(eis, off))
+        assertTrue(!com.reellits.app.camera.CinemaCameraController.StabilizationMode.requiresSessionRebuild(ois, off))
+
+        val available = listOf(1280 to 720, 1920 to 1080, 2560 to 1440, 3840 to 2160)
+        assertEquals(
+            3840 to 2160,
+            com.reellits.app.camera.CinemaCameraController.selectStreamDimensions(use4k = true, available)
+        )
+        assertEquals(
+            1920 to 1080,
+            com.reellits.app.camera.CinemaCameraController.selectStreamDimensions(use4k = false, available)
+        )
+    }
 }
