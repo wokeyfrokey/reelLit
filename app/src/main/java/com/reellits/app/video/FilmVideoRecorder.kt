@@ -239,7 +239,7 @@ class FilmVideoRecorder(context: Context) {
         }
         muxer = null
 
-        inputSurface?.release()
+        runCatching { inputSurface?.release() }
         inputSurface = null
 
         runCatching { pfd?.close() }
@@ -306,78 +306,109 @@ class FilmVideoRecorder(context: Context) {
         var audioDone = !hasAudio
         var lastVideoPtsUs = -1L
         var lastAudioPtsUs = -1L
+        var stoppedIdleLoops = 0
 
         while (!videoDone || !audioDone) {
+            var madeProgress = false
+
             if (!videoDone) {
-                val idx = vCodec.dequeueOutputBuffer(vInfo, 10_000)
-                when {
-                    idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        synchronized(muxerLock) {
-                            if (videoTrackIndex == -1) {
-                                videoTrackIndex = muxer?.addTrack(vCodec.outputFormat) ?: -1
+                var timeoutUs = 2_000L
+                while (!videoDone) {
+                    val idx = vCodec.dequeueOutputBuffer(vInfo, timeoutUs)
+                    timeoutUs = 0L
+                    when {
+                        idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            madeProgress = true
+                            synchronized(muxerLock) {
+                                if (videoTrackIndex == -1) {
+                                    videoTrackIndex = muxer?.addTrack(vCodec.outputFormat) ?: -1
+                                    videoConfigReady = true
+                                    maybeStartMuxer()
+                                }
+                            }
+                        }
+                        idx >= 0 -> {
+                            madeProgress = true
+                            val buf = vCodec.getOutputBuffer(idx)
+                            val isConfig = (vInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            if (isConfig) {
                                 videoConfigReady = true
-                                maybeStartMuxer()
+                                vInfo.size = 0
+                            }
+                            if (vInfo.size > 0 && buf != null) {
+                                synchronized(muxerLock) {
+                                    if (muxerStarted && videoTrackIndex >= 0) {
+                                        if (lastVideoPtsUs >= 0L && vInfo.presentationTimeUs <= lastVideoPtsUs) {
+                                            vInfo.presentationTimeUs = lastVideoPtsUs + 1L
+                                        }
+                                        lastVideoPtsUs = vInfo.presentationTimeUs
+                                        buf.position(vInfo.offset)
+                                        buf.limit(vInfo.offset + vInfo.size)
+                                        muxer?.writeSampleData(videoTrackIndex, buf, vInfo)
+                                    }
+                                }
+                            }
+                            vCodec.releaseOutputBuffer(idx, false)
+                            if ((vInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                videoDone = true
                             }
                         }
-                    }
-                    idx >= 0 -> {
-                        val buf = vCodec.getOutputBuffer(idx)
-                        val isConfig = (vInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                        if (isConfig) {
-                            videoConfigReady = true
-                            vInfo.size = 0
-                        }
-                        if (vInfo.size > 0 && buf != null && muxerStarted) {
-                            if (lastVideoPtsUs >= 0L && vInfo.presentationTimeUs <= lastVideoPtsUs) {
-                                vInfo.presentationTimeUs = lastVideoPtsUs + 1L
-                            }
-                            lastVideoPtsUs = vInfo.presentationTimeUs
-                            buf.position(vInfo.offset)
-                            buf.limit(vInfo.offset + vInfo.size)
-                            muxer?.writeSampleData(videoTrackIndex, buf, vInfo)
-                        }
-                        vCodec.releaseOutputBuffer(idx, false)
-                        if ((vInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            videoDone = true
-                        }
+                        else -> break
                     }
                 }
             }
 
             if (!audioDone && aCodec != null) {
-                val idx = aCodec.dequeueOutputBuffer(aInfo, 5_000)
-                when {
-                    idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        synchronized(muxerLock) {
-                            if (audioTrackIndex == -1) {
-                                audioTrackIndex = muxer?.addTrack(aCodec.outputFormat) ?: -1
+                var timeoutUs = 2_000L
+                while (!audioDone) {
+                    val idx = aCodec.dequeueOutputBuffer(aInfo, timeoutUs)
+                    timeoutUs = 0L
+                    when {
+                        idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            madeProgress = true
+                            synchronized(muxerLock) {
+                                if (audioTrackIndex == -1) {
+                                    audioTrackIndex = muxer?.addTrack(aCodec.outputFormat) ?: -1
+                                    audioConfigReady = true
+                                    maybeStartMuxer()
+                                }
+                            }
+                        }
+                        idx >= 0 -> {
+                            madeProgress = true
+                            val buf = aCodec.getOutputBuffer(idx)
+                            val isConfig = (aInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            if (isConfig) {
                                 audioConfigReady = true
-                                maybeStartMuxer()
+                                aInfo.size = 0
+                            }
+                            if (aInfo.size > 0 && buf != null) {
+                                synchronized(muxerLock) {
+                                    if (muxerStarted && audioTrackIndex >= 0) {
+                                        if (lastAudioPtsUs >= 0L && aInfo.presentationTimeUs <= lastAudioPtsUs) {
+                                            aInfo.presentationTimeUs = lastAudioPtsUs + 1L
+                                        }
+                                        lastAudioPtsUs = aInfo.presentationTimeUs
+                                        buf.position(aInfo.offset)
+                                        buf.limit(aInfo.offset + aInfo.size)
+                                        muxer?.writeSampleData(audioTrackIndex, buf, aInfo)
+                                    }
+                                }
+                            }
+                            aCodec.releaseOutputBuffer(idx, false)
+                            if ((aInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                audioDone = true
                             }
                         }
-                    }
-                    idx >= 0 -> {
-                        val buf = aCodec.getOutputBuffer(idx)
-                        val isConfig = (aInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                        if (isConfig) {
-                            audioConfigReady = true
-                            aInfo.size = 0
-                        }
-                        if (aInfo.size > 0 && buf != null && muxerStarted) {
-                            if (lastAudioPtsUs >= 0L && aInfo.presentationTimeUs <= lastAudioPtsUs) {
-                                aInfo.presentationTimeUs = lastAudioPtsUs + 1L
-                            }
-                            lastAudioPtsUs = aInfo.presentationTimeUs
-                            buf.position(aInfo.offset)
-                            buf.limit(aInfo.offset + aInfo.size)
-                            muxer?.writeSampleData(audioTrackIndex, buf, aInfo)
-                        }
-                        aCodec.releaseOutputBuffer(idx, false)
-                        if ((aInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            audioDone = true
-                        }
+                        else -> break
                     }
                 }
+            }
+
+            if (madeProgress) {
+                stoppedIdleLoops = 0
+            } else if (!isRecording.get() && !muxerStarted && ++stoppedIdleLoops > 50) {
+                break
             }
         }
     }

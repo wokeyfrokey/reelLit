@@ -53,8 +53,8 @@ class CinemaRenderer(
 
     @Volatile private var viewfinderWidth = 1080
     @Volatile private var viewfinderHeight = 1920
-    private var encoderWidth = 1920
-    private var encoderHeight = 1080
+    @Volatile private var encoderWidth = 1920
+    @Volatile private var encoderHeight = 1080
 
     private var oesTextureId = 0
     private var lutTextureId = 0
@@ -135,6 +135,7 @@ class CinemaRenderer(
     private var uHslHue = -1
     private var uHslSat = -1
     private var uHslLum = -1
+    private var uHasHsl = -1
     private var uShadowHue = -1
     private var uShadowSat = -1
     private var uMidtoneHue = -1
@@ -226,10 +227,17 @@ class CinemaRenderer(
     private val pendingLut = AtomicReference<CubeLut?>(null)
     private val lastUploadedLut = AtomicReference<CubeLut?>(null)
     private val showZebraFlag = AtomicBoolean(false)
+    private val framePending = AtomicBoolean(false)
+    private val histogramEnabledFlag = AtomicBoolean(false)
     private val beforeAfterFlag = AtomicBoolean(false)
     private val mirrorXFlag = AtomicBoolean(false)
     private val compareSplitXRef = AtomicReference(-1f)
     private val recordingActive = AtomicBoolean(false)
+    private var perfWindowStartMs = 0L
+    private var perfFrameCount = 0L
+    private var perfDrawNsSum = 0L
+    private var perfEncSwapNsSum = 0L
+    private var perfEncFrames = 0L
     @Volatile private var activeFps: Float = 24f
     @Volatile private var activeLutSize: Int = 17
     @Volatile private var deviceOrientationDeg: Int = 0
@@ -241,6 +249,7 @@ class CinemaRenderer(
     private var lastVideoPtsNs: Long = -1L
 
     private val frameAvailableRunnable = Runnable {
+        framePending.set(false)
         // A GL-thread exception must never crash the app mid-preview: log and
         // keep the pipeline; the next ingested frame retries from a consistent
         // encoder-restore state (drawPass4 is stateless between frames).
@@ -252,7 +261,7 @@ class CinemaRenderer(
     fun attachViewfinder(surface: Surface, width: Int, height: Int) {
         viewfinderWidth = width.coerceAtLeast(1)
         viewfinderHeight = height.coerceAtLeast(1)
-        val t = HandlerThread("reelLits-gl").also { it.start() }
+        val t = HandlerThread("reelLits-gl", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).also { it.start() }
         glThread = t
         val h = Handler(t.looper)
         glHandler = h
@@ -261,8 +270,10 @@ class CinemaRenderer(
             initGlResources()
             val st = SurfaceTexture(oesTextureId).apply {
                 setOnFrameAvailableListener({
-                    // RENDERMODE_WHEN_DIRTY: only schedule render when a new frame arrives
-                    glHandler?.post(frameAvailableRunnable)
+                    // RENDERMODE_WHEN_DIRTY: coalesce callbacks so queued draws never pile up
+                    if (framePending.compareAndSet(false, true)) {
+                        glHandler?.post(frameAvailableRunnable)
+                    }
                 }, glHandler)
             }
             surfaceTexture = st
@@ -276,6 +287,7 @@ class CinemaRenderer(
     }
 
     fun detachViewfinder() {
+        framePending.set(false)
         val h = glHandler
         val t = glThread
         if (h != null && t != null) {
@@ -546,6 +558,7 @@ class CinemaRenderer(
         uHslHue = loc(compositeProgram, "uHslHue")
         uHslSat = loc(compositeProgram, "uHslSat")
         uHslLum = loc(compositeProgram, "uHslLum")
+        uHasHsl = loc(compositeProgram, "uHasHsl")
         uShadowHue = loc(compositeProgram, "uShadowHue")
         uShadowSat = loc(compositeProgram, "uShadowSat")
         uMidtoneHue = loc(compositeProgram, "uMidtoneHue")
@@ -630,6 +643,7 @@ class CinemaRenderer(
 
         // Pass 4a: Viewfinder EGLSurface (zebras + before/after + split wipe allowed)
         val nowMs = SystemClock.elapsedRealtime()
+        val drawStartNs = SystemClock.elapsedRealtimeNanos()
         EGL14.eglMakeCurrent(eglDisplay, viewfinderEglSurface, viewfinderEglSurface, eglContext)
         drawPass4(
             width = viewfinderWidth,
@@ -641,9 +655,14 @@ class CinemaRenderer(
             compareSplitX = compareSplitXRef.get(),
             isEncoderPass = false
         )
+        perfDrawNsSum += (SystemClock.elapsedRealtimeNanos() - drawStartNs)
 
-        // Throttled histogram sampling (~10 fps)
-        if (onHistogramSample != null && nowMs - lastHistMs >= 95L) {
+        // Throttled histogram sampling (~10 fps), only when visible and not recording 4K
+        if (onHistogramSample != null &&
+            histogramEnabledFlag.get() &&
+            !(recordingActive.get() && maxOf(encoderWidth, encoderHeight) >= 3840) &&
+            nowMs - lastHistMs >= 95L
+        ) {
             lastHistMs = nowMs
             sampleHistogram()
         }
@@ -690,12 +709,15 @@ class CinemaRenderer(
                     }
                     lastVideoPtsNs = relativePtsNs
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, relativePtsNs)
+                    val encSwapStartNs = SystemClock.elapsedRealtimeNanos()
                     if (!EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)) {
                         android.util.Log.e(
                             "CinemaRenderer",
                             "encoder eglSwapBuffers failed: 0x${EGL14.eglGetError().toString(16)}"
                         )
                     }
+                    perfEncSwapNsSum += (SystemClock.elapsedRealtimeNanos() - encSwapStartNs)
+                    perfEncFrames++
                 } finally {
                     // ALWAYS restore the viewfinder current — even if a draw or
                     // swap throws — otherwise every later viewfinder GL call
@@ -713,6 +735,29 @@ class CinemaRenderer(
         if (onRawSceneLuma != null && rawMeteringEnabled.get() && nowMs - lastMeterMs >= 95L) {
             lastMeterMs = nowMs
             sampleRawSceneLuma()
+        }
+
+        // Zero-alloc 1s / 60-frame profiler
+        perfFrameCount++
+        if (perfWindowStartMs == 0L) {
+            perfWindowStartMs = nowMs
+        } else {
+            val elapsedMs = nowMs - perfWindowStartMs
+            if (elapsedMs >= 1000L || perfFrameCount >= 60L) {
+                val camFps = perfFrameCount * 1000f / elapsedMs.coerceAtLeast(1L)
+                val avgDrawMs = (perfDrawNsSum / perfFrameCount.coerceAtLeast(1L)) / 1_000_000f
+                val avgEncSwapMs = if (perfEncFrames > 0L) (perfEncSwapNsSum / perfEncFrames) / 1_000_000f else 0f
+                android.util.Log.d(
+                    "ReelPerf",
+                    "camFps=${"%.1f".format(camFps)} drawMs=${"%.2f".format(avgDrawMs)} " +
+                        "encSwapMs=${"%.2f".format(avgEncSwapMs)} res=${encoderWidth}x${encoderHeight} rec=${recordingActive.get()}"
+                )
+                perfWindowStartMs = nowMs
+                perfFrameCount = 0L
+                perfDrawNsSum = 0L
+                perfEncSwapNsSum = 0L
+                perfEncFrames = 0L
+            }
         }
     }
 
@@ -931,11 +976,19 @@ class CinemaRenderer(
         GLES30.glUniform1f(uSaturation, params.saturation)
 
         val bands = params.hslBands
+        var hasHsl = false
         for (i in 0 until 8) {
             if (i < bands.size) {
-                hslHueArr[i] = bands[i].hue
-                hslSatArr[i] = bands[i].saturation
-                hslLumArr[i] = bands[i].luminance
+                val b = bands[i]
+                hslHueArr[i] = b.hue
+                hslSatArr[i] = b.saturation
+                hslLumArr[i] = b.luminance
+                if (kotlin.math.abs(b.hue) > 0.001f ||
+                    kotlin.math.abs(b.saturation) > 0.001f ||
+                    kotlin.math.abs(b.luminance) > 0.001f
+                ) {
+                    hasHsl = true
+                }
             } else {
                 hslHueArr[i] = 0f; hslSatArr[i] = 0f; hslLumArr[i] = 0f
             }
@@ -943,6 +996,7 @@ class CinemaRenderer(
         GLES30.glUniform1fv(uHslHue, 8, hslHueArr, 0)
         GLES30.glUniform1fv(uHslSat, 8, hslSatArr, 0)
         GLES30.glUniform1fv(uHslLum, 8, hslLumArr, 0)
+        GLES30.glUniform1f(uHasHsl, if (hasHsl) 1f else 0f)
 
         GLES30.glUniform1f(uShadowHue, params.shadowHue / 360f)
         GLES30.glUniform1f(uShadowSat, params.shadowSat)
@@ -994,6 +1048,10 @@ class CinemaRenderer(
         GLES30.glUniform1f(uShowZebra, showZebra)
         GLES30.glUniform1f(uBeforeAfter, beforeAfter)
         GLES30.glUniform1f(uCompareSplitX, compareSplitX)
+    }
+
+    fun setHistogramEnabled(enabled: Boolean) {
+        histogramEnabledFlag.set(enabled)
     }
 
     private fun sampleHistogram() {
@@ -1688,6 +1746,7 @@ uniform float uSaturation;
 uniform float uHslHue[8];
 uniform float uHslSat[8];
 uniform float uHslLum[8];
+uniform float uHasHsl;
 uniform float uShadowHue;
 uniform float uShadowSat;
 uniform float uMidtoneHue;
@@ -1758,9 +1817,10 @@ vec3 sampleCamCA(vec2 p, vec2 caOff) {
     return vec3(sampleCam(p + caOff).r, sampleCam(p).g, sampleCam(p - caOff).b);
 }
 
-// Luma-preserving 8-tap bilateral YCbCr chroma-only denoise: strips high-ISO
-// blue/green/magenta Bayer confetti when Samsung HAL aborts TNR mid-pan while
-// leaving Rec.709 luminance sharpness 100% untouched.
+// Luma-preserving 4-tap diagonal bilateral YCbCr chroma-only denoise: strips
+// high-ISO blue/green/magenta Bayer confetti when Samsung HAL aborts TNR
+// mid-pan while leaving Rec.709 luminance sharpness 100% untouched. Uses plain
+// sampleCam (4 OES fetches total instead of 24 when CA is active).
 vec3 denoiseChromaPreGrade(vec3 centerCol, vec2 uv, vec2 caOff, vec2 baseTexel) {
     const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
     float yC = dot(centerCol, LW);
@@ -1768,12 +1828,11 @@ vec3 denoiseChromaPreGrade(vec3 centerCol, vec2 uv, vec2 caOff, vec2 baseTexel) 
     vec2 cSum = cc;
     float wSum = 1.0;
 
-    vec2 offs[8] = vec2[8](
-        vec2( 2.0,  2.0), vec2(-2.0,  2.0), vec2( 2.0, -2.0), vec2(-2.0, -2.0),
-        vec2( 3.5,  0.0), vec2(-3.5,  0.0), vec2( 0.0,  3.5), vec2( 0.0, -3.5)
+    vec2 offs[4] = vec2[4](
+        vec2( 2.0,  2.0), vec2(-2.0,  2.0), vec2( 2.0, -2.0), vec2(-2.0, -2.0)
     );
-    for (int i = 0; i < 8; i++) {
-        vec3 s = sampleCamCA(uv + offs[i] * baseTexel, caOff);
+    for (int i = 0; i < 4; i++) {
+        vec3 s = sampleCam(uv + offs[i] * baseTexel);
         float yS = dot(s, LW);
         vec2 cs = vec2(s.b - yS, s.r - yS);
         float dy = yS - yC;
@@ -2002,15 +2061,11 @@ void main() {
     vec3 col = sampleCamCA(uv, caOff);
     if (uLensSoftness > 0.001) {
         vec2 soft = (vec2(0.0028) * vec2(1.0, uFrameAspect)) / max(uContentScale, vec2(1e-3));
-        vec3 softSum = col * 0.28
-            + sampleCamCA(uv + vec2(soft.x, 0.0), caOff) * 0.11
-            + sampleCamCA(uv - vec2(soft.x, 0.0), caOff) * 0.11
-            + sampleCamCA(uv + vec2(0.0, soft.y), caOff) * 0.11
-            + sampleCamCA(uv - vec2(0.0, soft.y), caOff) * 0.11
-            + sampleCamCA(uv + soft, caOff) * 0.07
-            + sampleCamCA(uv - soft, caOff) * 0.07
-            + sampleCamCA(uv + vec2(soft.x, -soft.y), caOff) * 0.07
-            + sampleCamCA(uv + vec2(-soft.x, soft.y), caOff) * 0.07;
+        vec3 softSum = col * 0.36
+            + (sampleCam(uv + soft)
+                + sampleCam(uv - soft)
+                + sampleCam(uv + vec2(soft.x, -soft.y))
+                + sampleCam(uv + vec2(-soft.x, soft.y))) * 0.16;
         col = mix(col, softSum, clamp(uLensSoftness * 0.85, 0.0, 0.85));
     }
 
@@ -2239,27 +2294,29 @@ void main() {
     // neighbor-gap half-widths; linear triangular weights partition unity around
     // the full 360° hue circle so bands cross-fade seamlessly and red wraps at
     // 0°/360°; hue ±30°, saturation x<=2.5, value ±30%)
-    const float HSL_CENTERS[8]   = float[8](0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 275.0, 315.0);
-    const float HSL_PREV_GAPS[8] = float[8](45.0, 30.0, 30.0, 60.0, 60.0, 60.0, 35.0, 40.0);
-    const float HSL_NEXT_GAPS[8] = float[8](30.0, 30.0, 60.0, 60.0, 60.0, 35.0, 40.0, 45.0);
-    float hslMx = max(col.r, max(col.g, col.b));
-    float hslMn = min(col.r, min(col.g, col.b));
-    float hslHue = rgbToHsv(clamp(col, 0.0, 1.0)).x * 360.0;
-    float hueShift = 0.0; float satMul = 1.0; float valAdd = 0.0;
-    for (int i = 0; i < 8; i++) {
-        float dHue = mod(hslHue - HSL_CENTERS[i] + 540.0, 360.0) - 180.0;
-        float halfW = (dHue >= 0.0) ? HSL_NEXT_GAPS[i] : HSL_PREV_GAPS[i];
-        float w = clamp(1.0 - abs(dHue) / max(halfW, 1.0), 0.0, 1.0);
-        hueShift += uHslHue[i] * 30.0 * w;
-        satMul += uHslSat[i] * w;
-        valAdd += uHslLum[i] * 0.30 * w;
+    if (uHasHsl > 0.5) {
+        const float HSL_CENTERS[8]   = float[8](0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 275.0, 315.0);
+        const float HSL_PREV_GAPS[8] = float[8](45.0, 30.0, 30.0, 60.0, 60.0, 60.0, 35.0, 40.0);
+        const float HSL_NEXT_GAPS[8] = float[8](30.0, 30.0, 60.0, 60.0, 60.0, 35.0, 40.0, 45.0);
+        float hslMx = max(col.r, max(col.g, col.b));
+        float hslMn = min(col.r, min(col.g, col.b));
+        float hslHue = rgbToHsv(clamp(col, 0.0, 1.0)).x * 360.0;
+        float hueShift = 0.0; float satMul = 1.0; float valAdd = 0.0;
+        for (int i = 0; i < 8; i++) {
+            float dHue = mod(hslHue - HSL_CENTERS[i] + 540.0, 360.0) - 180.0;
+            float halfW = (dHue >= 0.0) ? HSL_NEXT_GAPS[i] : HSL_PREV_GAPS[i];
+            float w = clamp(1.0 - abs(dHue) / max(halfW, 1.0), 0.0, 1.0);
+            hueShift += uHslHue[i] * 30.0 * w;
+            satMul += uHslSat[i] * w;
+            valAdd += uHslLum[i] * 0.30 * w;
+        }
+        float hslS = (hslMx - hslMn) / max(hslMx, 1e-4);
+        col = hsvToRgb(vec3(
+            mod(hslHue + hueShift, 360.0) / 360.0,
+            clamp(hslS * clamp(satMul, 0.0, 2.5), 0.0, 1.0),
+            clamp(hslMx * (1.0 + valAdd), 0.0, 1.0)
+        ));
     }
-    float hslS = (hslMx - hslMn) / max(hslMx, 1e-4);
-    col = hsvToRgb(vec3(
-        mod(hslHue + hueShift, 360.0) / 360.0,
-        clamp(hslS * clamp(satMul, 0.0, 2.5), 0.0, 1.0),
-        clamp(hslMx * (1.0 + valAdd), 0.0, 1.0)
-    ));
 
     // Calibration RGB shifts (hue crosstalk + per-primary saturation; phosLit has no
     // calibration stage, so zero values are a bit-exact no-op for 1:1 parity)
@@ -2277,15 +2334,17 @@ void main() {
     }
 
     // Split Toning / Color Grading (Shadows, Midtones, Highlights, Global)
-    float balL = clamp(dot(col, vec3(0.2126, 0.7152, 0.0722)) + uSplitBalance * 0.35, 0.0, 1.0);
-    float spread = mix(0.15, 0.55, uSplitBlending);
-    float shMask = 1.0 - smoothstep(0.0, 0.5 + spread * 0.4, balL);
-    float hiMask = smoothstep(0.5 - spread * 0.4, 1.0, balL);
-    float midMask = clamp(1.0 - shMask - hiMask, 0.0, 1.0);
-    col += (hsvToRgb(vec3(uShadowHue, 1.0, 0.5)) - 0.5) * (uShadowSat * shMask * 0.35);
-    col += (hsvToRgb(vec3(uMidtoneHue, 1.0, 0.5)) - 0.5) * (uMidtoneSat * midMask * 0.25);
-    col += (hsvToRgb(vec3(uHighlightHue, 1.0, 0.5)) - 0.5) * (uHighlightSat * hiMask * 0.35);
-    col += (hsvToRgb(vec3(uGlobalHue, 1.0, 0.5)) - 0.5) * (uGlobalSat * 0.25);
+    if (uShadowSat > 0.001 || uMidtoneSat > 0.001 || uHighlightSat > 0.001 || uGlobalSat > 0.001) {
+        float balL = clamp(dot(col, vec3(0.2126, 0.7152, 0.0722)) + uSplitBalance * 0.35, 0.0, 1.0);
+        float spread = mix(0.15, 0.55, uSplitBlending);
+        float shMask = 1.0 - smoothstep(0.0, 0.5 + spread * 0.4, balL);
+        float hiMask = smoothstep(0.5 - spread * 0.4, 1.0, balL);
+        float midMask = clamp(1.0 - shMask - hiMask, 0.0, 1.0);
+        if (uShadowSat > 0.001) col += (hsvToRgb(vec3(uShadowHue, 1.0, 0.5)) - 0.5) * (uShadowSat * shMask * 0.35);
+        if (uMidtoneSat > 0.001) col += (hsvToRgb(vec3(uMidtoneHue, 1.0, 0.5)) - 0.5) * (uMidtoneSat * midMask * 0.25);
+        if (uHighlightSat > 0.001) col += (hsvToRgb(vec3(uHighlightHue, 1.0, 0.5)) - 0.5) * (uHighlightSat * hiMask * 0.35);
+        if (uGlobalSat > 0.001) col += (hsvToRgb(vec3(uGlobalHue, 1.0, 0.5)) - 0.5) * (uGlobalSat * 0.25);
+    }
 
     // 5. Film Finish & Temporal Flicker (highlight shoulder moved pre-LUT above)
 

@@ -246,4 +246,48 @@ class ReelLitStabilityReleaseTest {
             com.reellits.app.camera.CinemaCameraController.selectStreamDimensions(use4k = false, available)
         )
     }
+
+    @Test
+    fun bestFpsRangePrefersFixedOrHighestFloor() {
+        assertEquals(
+            24 to 24,
+            com.reellits.app.camera.CinemaCameraController.selectBestFpsBounds(
+                24,
+                listOf(12 to 24, 15 to 24, 24 to 24, 30 to 30)
+            )
+        )
+        assertEquals(
+            15 to 24,
+            com.reellits.app.camera.CinemaCameraController.selectBestFpsBounds(
+                24,
+                listOf(12 to 24, 15 to 24, 15 to 30, 30 to 30)
+            )
+        )
+        assertEquals(
+            24 to 30,
+            com.reellits.app.camera.CinemaCameraController.selectBestFpsBounds(
+                24,
+                listOf(12 to 30, 15 to 30, 24 to 30)
+            )
+        )
+        assertEquals(
+            30 to 30,
+            com.reellits.app.camera.CinemaCameraController.selectBestFpsBounds(30, emptyList())
+        )
+    }
+
+    @Test
+    fun rendererShaderGuardsExpensiveStagesAndPreservesHslCenters() {
+        val candidates = listOf(
+            java.io.File("src/main/java/com/reellits/app/gl/CinemaRenderer.kt"),
+            java.io.File("reelLit/src/main/java/com/reellits/app/gl/CinemaRenderer.kt")
+        )
+        val file = candidates.firstOrNull { it.isFile }
+            ?: throw AssertionError("CinemaRenderer.kt not found")
+        val src = file.readText()
+        assertTrue(src.contains("uHasHsl"))
+        assertTrue(src.contains("if (uHasHsl > 0.5)"))
+        assertTrue(src.contains("uShadowSat > 0.001"))
+        assertTrue(src.contains("float[8](0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 275.0, 315.0)"))
+    }
 }

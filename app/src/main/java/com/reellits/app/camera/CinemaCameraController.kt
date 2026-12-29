@@ -157,6 +157,7 @@ class CinemaCameraController(
 
     private var logicalCameraId: String = "0"
     @Volatile private var preferredNrMode: Int = CaptureRequest.NOISE_REDUCTION_MODE_OFF
+    @Volatile private var availableFpsRanges: List<Range<Int>> = emptyList()
     private var evStepSize: Float = 1f / 3f
     private var evRange: Range<Int> = Range(-6, 6)
     private var isoRange: Range<Int> = Range(50, 3200)
@@ -237,7 +238,7 @@ class CinemaCameraController(
         stop()
         config = initialConfig
         surfaceTexture = texture
-        val t = HandlerThread("reelLits-camera").also { it.start() }
+        val t = HandlerThread("reelLits-camera", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).also { it.start() }
         thread = t
         val h = Handler(t.looper)
         handler = h
@@ -501,6 +502,7 @@ class CinemaCameraController(
         }
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         availableStreamSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+        availableFpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.toList().orEmpty()
         loadStabilizationCapabilities(cameraId)
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.let { evStepSize = it.toFloat() }
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.let { evRange = it }
@@ -729,9 +731,9 @@ class CinemaCameraController(
         val texture = surfaceTexture ?: return
         val h = handler ?: return
 
-        captureSession?.close()
+        runCatching { captureSession?.close() }
         captureSession = null
-        previewSurface?.release()
+        runCatching { previewSurface?.release() }
 
         val size = activeSize()
         texture.setDefaultBufferSize(size.width, size.height)
@@ -769,6 +771,7 @@ class CinemaCameraController(
         }
         val lens = lenses.getOrNull(activeLensIndex)
         val fps = config.targetFps.coerceIn(24, 60)
+        val fpsRange = selectBestFpsRange(fps, availableFpsRanges)
         val targetVideoSize = if (config.use4k) Size(3840, 2160) else Size(1920, 1080)
         android.util.Log.i(
             "CinemaCamera",
@@ -776,7 +779,7 @@ class CinemaCameraController(
                 "stabilization=${effectiveStabilizationMode().label} " +
                 "streamSize=${size.width}x${size.height} " +
                 "targetVideoSize=${targetVideoSize.width}x${targetVideoSize.height} " +
-                "zoomRatio=${lens?.zoomRatio ?: 1.0f} fpsRange=[$fps,$fps]"
+                "zoomRatio=${lens?.zoomRatio ?: 1.0f} fpsRange=[${fpsRange.lower},${fpsRange.upper}]"
         )
         runCatching { device.createCaptureSession(sessionConfig) }
             .onFailure { listener.onError("Session error: ${it.message}") }
@@ -831,7 +834,7 @@ class CinemaCameraController(
         }
 
         val fps = config.targetFps.coerceIn(24, 60)
-        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, selectBestFpsRange(fps, availableFpsRanges))
 
         val frameDurationNs = 1_000_000_000L / fps
         val lockShutterNs = 1_000_000_000L / (2L * fps)
@@ -987,6 +990,27 @@ class CinemaCameraController(
     }
 
     companion object {
+        fun selectBestFpsBounds(targetFps: Int, available: List<Pair<Int, Int>>): Pair<Int, Int> {
+            val clamped = targetFps.coerceIn(24, 60)
+            if (available.isEmpty()) return clamped to clamped
+            val exact = clamped to clamped
+            if (exact in available) return exact
+            available
+                .filter { (_, upper) -> upper == clamped }
+                .maxByOrNull { (lower, _) -> lower }
+                ?.let { return it }
+            available
+                .filter { (lower, upper) -> lower <= clamped && upper >= clamped }
+                .maxWithOrNull(compareBy<Pair<Int, Int>> { it.first }.thenBy { -it.second })
+                ?.let { return it }
+            return exact
+        }
+
+        fun selectBestFpsRange(targetFps: Int, available: List<Range<Int>>): Range<Int> {
+            val (lo, hi) = selectBestFpsBounds(targetFps, available.map { it.lower to it.upper })
+            return Range(lo, hi)
+        }
+
         fun selectStreamDimensions(use4k: Boolean, available: List<Pair<Int, Int>>): Pair<Int, Int> {
             val target = if (use4k) 3840 to 2160 else 1920 to 1080
             if (available.isEmpty()) return target

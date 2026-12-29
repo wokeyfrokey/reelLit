@@ -540,6 +540,7 @@ class MainActivity : AppCompatActivity() {
         b.drawerHistogram.setOnClickListener { view ->
             haptic(view)
             histogramEnabled = !histogramEnabled
+            renderer.setHistogramEnabled(histogramEnabled)
             b.liveHistogram.visibility = if (histogramEnabled) View.VISIBLE else View.GONE
             b.drawerHistogram.setTextColor(if (histogramEnabled) AMBER else WHITE)
             b.drawerHistogram.text = if (histogramEnabled) "Histogram: ON" else "Histogram"
