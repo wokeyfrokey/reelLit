@@ -384,7 +384,7 @@ class CinemaCameraController(
                 afTriggerMinFrame = Long.MAX_VALUE
                 lastAfFocused = null
                 lastAfScanning = null
-                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                     applyBaseSettings(this)
                     if (useAf) {
                         set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
@@ -406,7 +406,7 @@ class CinemaCameraController(
             val device = cameraDevice ?: return@post
             if (!locked) {
                 runCatching {
-                    val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                    val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                         applyBaseSettings(this)
                         set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
                     }
@@ -428,7 +428,7 @@ class CinemaCameraController(
                 afTriggerMinFrame = Long.MAX_VALUE
                 lastAfFocused = null
                 lastAfScanning = null
-                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                     applyBaseSettings(this)
                     if (useAf) {
                         set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
@@ -730,6 +730,11 @@ class CinemaCameraController(
                 }
             }
         )
+        runCatching {
+            val sessionReq = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            applyBaseSettings(sessionReq)
+            sessionConfig.sessionParameters = sessionReq.build()
+        }
         runCatching { device.createCaptureSession(sessionConfig) }
             .onFailure { listener.onError("Session error: ${it.message}") }
     }
@@ -738,7 +743,7 @@ class CinemaCameraController(
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         runCatching {
-            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             applyBaseSettings(builder)
             session.setRepeatingRequest(builder.build(), captureCallback, handler)
         }.onFailure {
@@ -749,6 +754,7 @@ class CinemaCameraController(
     private fun applyBaseSettings(builder: CaptureRequest.Builder) {
         val surface = previewSurface ?: return
         builder.addTarget(surface)
+        builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
 
         // Clean HAL stream: EDGE_MODE stays OFF (no synthetic sharpening halos).
         // Prefer NOISE_REDUCTION_MODE_MINIMAL when supported (removes high-ISO
