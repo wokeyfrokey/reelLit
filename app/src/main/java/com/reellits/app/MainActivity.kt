@@ -357,6 +357,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            override fun onStabilizationChanged(effectiveMode: CinemaCameraController.StabilizationMode) {
+                runOnUiThread { updateStabilizationPill(effectiveMode) }
+            }
+
             override fun onTelemetry(iso: Int, shutterNs: Long, actualFps: Int) {
                 runOnUiThread {
                     lastLiveIso = iso
@@ -492,8 +496,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateStabilizationPill(mode: CinemaCameraController.StabilizationMode) {
+        b.btnStabilization.text = mode.label
+        b.btnStabilization.setTextColor(
+            if (mode == CinemaCameraController.StabilizationMode.OFF) PILL_MUTED else AMBER
+        )
+    }
+
     private fun setupTopBar() {
         updateFormatPill()
+        updateStabilizationPill(cameraController.effectiveStabilizationMode())
+        b.btnStabilization.setOnClickListener { view ->
+            if (isRecording) return@setOnClickListener
+            haptic(view)
+            val next = cameraController.cycleStabilizationMode()
+            updateStabilizationPill(next)
+        }
         b.pillFormat.setOnClickListener { view ->
             haptic(view)
             val show = b.formatPopover.visibility != View.VISIBLE
@@ -1847,6 +1865,8 @@ class MainActivity : AppCompatActivity() {
         isRecording = true
         b.btnFlipCamera.isEnabled = false
         b.btnFlipCamera.alpha = 0.35f
+        b.btnStabilization.isEnabled = false
+        b.btnStabilization.alpha = 0.35f
         renderer.attachEncoderSurface(session.inputSurface, session.width, session.height, orientSnap)
         styleShutterButton(recording = true)
         b.recTimer.visibility = View.VISIBLE
@@ -1864,6 +1884,8 @@ class MainActivity : AppCompatActivity() {
         isRecording = false
         b.btnFlipCamera.isEnabled = true
         b.btnFlipCamera.alpha = 1f
+        b.btnStabilization.isEnabled = true
+        b.btnStabilization.alpha = 1f
         recTimerJob?.cancel()
         recTimerJob = null
         renderer.detachEncoderSurface()

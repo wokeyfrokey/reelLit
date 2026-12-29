@@ -175,6 +175,8 @@ class CinemaRenderer(
     private var uBeforeAfter = -1
     private var uCompareSplitX = -1
     private var uMirrorX = -1
+    private var uFrameIndex = -1
+    private var cameraFrameIndex = 0
 
     // Pre-allocated scratch buffers (never allocated in onDrawFrame)
     private val stMatrix = FloatArray(16)
@@ -567,6 +569,7 @@ class CinemaRenderer(
         uBeforeAfter = loc(compositeProgram, "uBeforeAfter")
         uCompareSplitX = loc(compositeProgram, "uCompareSplitX")
         uMirrorX = loc(compositeProgram, "uMirrorX")
+        uFrameIndex = loc(compositeProgram, "uFrameIndex")
     }
 
     private fun renderFrame() {
@@ -580,6 +583,7 @@ class CinemaRenderer(
             st.updateTexImage()
             st.getTransformMatrix(stMatrix)
             lastTexUpdateNs = nowNs
+            cameraFrameIndex++
             // Deterministic capture-clock seed: each ingested reel frame advances
             // the shader time by exactly one frame period instead of wall-clock
             // elapsed time. Flicker/grain/light-leak step identically between the
@@ -860,6 +864,7 @@ class CinemaRenderer(
         val effBeforeAfter = if (isEncoderPass) 0f else beforeAfter
         val effCompareSplitX = if (isEncoderPass) -1f else compareSplitX
         GLES30.glUniform1f(uMirrorX, if (!isEncoderPass && mirrorXFlag.get()) 1f else 0f)
+        if (uFrameIndex != -1) GLES30.glUniform1i(uFrameIndex, cameraFrameIndex)
         bindLookUniforms(params, timeSec, effZebra, effBeforeAfter, effCompareSplitX)
 
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
@@ -1559,6 +1564,7 @@ uniform float uShowZebra;
 uniform float uBeforeAfter;
 uniform float uCompareSplitX;
 uniform float uMirrorX;
+uniform int uFrameIndex;
 
 float curveCoord(float v) {
     // Texel-center u for the 256x1 ramp (phosLit parity): texel i centers
@@ -1872,7 +1878,8 @@ void main() {
         vec3 LW = vec3(0.2126, 0.7152, 0.0722);
         float lC = dot(col, LW);
         float lapL = lC * 4.0 - (dot(n, LW) + dot(s, LW) + dot(e, LW) + dot(w, LW));
-        col = clamp(col + vec3(lapL * (uSharpen * 0.45)), 0.0, 1.0);
+        float sharpCore = smoothstep(0.010, 0.035, abs(lapL));
+        col = clamp(col + vec3(lapL * sharpCore * (uSharpen * 0.45)), 0.0, 1.0);
     }
 
     // Pre-grade camera luminance for Clarity, captured right after Stage 1
@@ -1916,9 +1923,10 @@ void main() {
         vec3 blurPreGrade = texture(uClarityTex, clarUv).rgb;
         float blurPreGradeLuma = dot(max(blurPreGrade, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
         float detailLuma = rawPreGradeLuma - blurPreGradeLuma;
+        float noiseCore = smoothstep(0.010, 0.035, abs(detailLuma));
         float curLuma = dot(max(col, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
         float midtoneWeight = 4.0 * curLuma * (1.0 - curLuma);
-        float targetLuma = max(curLuma + detailLuma * (uClarity * 0.90) * midtoneWeight, 0.0);
+        float targetLuma = max(curLuma + detailLuma * noiseCore * (uClarity * 0.90) * midtoneWeight, 0.0);
         float lumaScale = clamp(targetLuma / max(curLuma, 1e-4), 0.35, 2.25);
         col *= lumaScale;
     }
@@ -2129,9 +2137,9 @@ void main() {
     // 5. Film Finish & Temporal Flicker (highlight shoulder moved pre-LUT above)
 
     if (uGrain > 0.001) {
-        // Explicit 32-bit integer frame seed: grain is fully decorrelated per
-        // frame (no seed float drift, no 1-second loop).
-        highp uint gFrame = uint(floor(mod(uTime * 60.0, 65536.0)));
+        // Explicit 32-bit integer frame seed driven once per camera frame:
+        // identical across viewfinder and encoder, zero mediump float drift.
+        highp uint gFrame = uint(uFrameIndex);
         // Aspect-neutral virtual grain coordinates: portrait base 540x960,
         // coarsening smoothly from fine dust to 8mm/16mm clumps with Grain Size.
         float cellScale = mix(1.0, 4.0, clamp(uGrainSize, 0.0, 1.0));
@@ -2161,10 +2169,11 @@ void main() {
     if (uColorGrain > 0.001) {
         float cgScale = mix(1.0, 3.2, clamp(uGrainSize, 0.0, 1.0));
         vec2 dyeCell = floor(surfUv * (820.0 / cgScale));
-        float dyeSeed = mod(uTime * 257.0, 4096.0);
-        float nr = hash12(dyeCell + dyeSeed + vec2(0.0, 0.0)) - 0.5;
-        float ng = hash12(dyeCell + dyeSeed + vec2(31.7, 11.3)) - 0.5;
-        float nb = hash12(dyeCell + dyeSeed + vec2(57.1, 91.7)) - 0.5;
+        highp ivec2 dCellI = ivec2(dyeCell);
+        highp uint dFrame = uint(uFrameIndex);
+        float nr = printHash31(dCellI, dFrame ^ 0x517CC1B7u) - 0.5;
+        float ng = printHash31(dCellI + ivec2(31, 11), dFrame ^ 0x9E3779B9u) - 0.5;
+        float nb = printHash31(dCellI + ivec2(57, 91), dFrame ^ 0x85EBCA6Bu) - 0.5;
         float dyeLuma = dot(clamp(col, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
         float dyeWeight = 0.30 + 2.0 * dyeLuma * (1.0 - dyeLuma) + 0.55 * (1.0 - dyeLuma);
         col += vec3(nr, ng * 0.55, nb * (1.25 + (1.0 - dyeLuma) * 0.5))
@@ -2226,9 +2235,10 @@ void main() {
     // the graded path (uBeforeAfter < 0.5) and BEFORE the Aspect Gate so pure
     // #000000 gate bars stay exact 0, 0, 0.
     if (uBeforeAfter < 0.5) {
-        float ditherSeed = mod(uTime * 60.0, 4096.0);
-        float d1 = printHash21(gl_FragCoord.xy + vec2(ditherSeed * 1.37, 0.0));
-        float d2 = printHash21(gl_FragCoord.xy + vec2(0.0, ditherSeed * 2.13) + 17.3);
+        highp ivec2 dPx = ivec2(floor(gl_FragCoord.xy));
+        highp uint dFrm = uint(uFrameIndex);
+        float d1 = printHash31(dPx, dFrm ^ 0x517CC1B7u);
+        float d2 = printHash31(dPx + ivec2(17, 31), dFrm ^ 0x9E3779B9u);
         float tpdf = (d1 + d2 - 1.0) / 255.0;
         col = clamp(col + vec3(tpdf), 0.0, 1.0);
     }

@@ -32,11 +32,40 @@ class CinemaCameraController(
     context: Context,
     private val listener: Listener
 ) {
+    enum class StabilizationMode(val label: String) {
+        OIS("OIS"),
+        OFF("OFF"),
+        EIS("EIS");
+
+        fun next(): StabilizationMode = when (this) {
+            OIS -> OFF
+            OFF -> EIS
+            EIS -> OIS
+        }
+
+        companion object {
+            fun effectiveFor(
+                preferred: StabilizationMode,
+                supportsOis: Boolean,
+                supportsEis: Boolean
+            ): StabilizationMode = when (preferred) {
+                OIS -> if (supportsOis) OIS else OFF
+                OFF -> OFF
+                EIS -> when {
+                    supportsEis -> EIS
+                    supportsOis -> OIS
+                    else -> OFF
+                }
+            }
+        }
+    }
+
     interface Listener {
         fun onLensesReady(lenses: List<PhysicalLens>, activeIndex: Int)
         fun onTelemetry(iso: Int, shutterNs: Long, actualFps: Int)
         fun onAfStateChanged(isFocused: Boolean, isScanning: Boolean) {}
         fun onFacingChanged(isFront: Boolean) {}
+        fun onStabilizationChanged(effectiveMode: StabilizationMode) {}
         fun onError(message: String)
     }
 
@@ -60,6 +89,14 @@ class CinemaCameraController(
     )
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val camPrefs = context.getSharedPreferences("reellits_camera_prefs", Context.MODE_PRIVATE)
+    @Volatile private var preferredStabilizationMode: StabilizationMode =
+        camPrefs.getString("stabilization_mode", StabilizationMode.OIS.name)
+            ?.let { saved -> StabilizationMode.entries.firstOrNull { it.name == saved } }
+            ?: StabilizationMode.OIS
+    @Volatile private var supportsOis: Boolean = false
+    @Volatile private var supportsEis: Boolean = false
+    @Volatile private var supportsPreviewEis: Boolean = false
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
 
@@ -194,6 +231,7 @@ class CinemaCameraController(
                 return@post
             }
             listener.onLensesReady(lenses, activeLensIndex)
+            listener.onStabilizationChanged(effectiveStabilizationMode())
             openCameraInternal(lenses[activeLensIndex].logicalCameraId)
         }
     }
@@ -232,12 +270,35 @@ class CinemaCameraController(
             }
         }
         handler?.post {
+            loadStabilizationCapabilities(lens.physicalCameraId ?: lens.logicalCameraId)
+            listener.onStabilizationChanged(effectiveStabilizationMode())
             if (lens.logicalCameraId != logicalCameraId) {
                 openCameraInternal(lens.logicalCameraId)
             } else {
                 updateRepeatingRequest()
             }
         }
+    }
+
+    fun effectiveStabilizationMode(): StabilizationMode =
+        StabilizationMode.effectiveFor(preferredStabilizationMode, supportsOis, supportsEis)
+
+    fun cycleStabilizationMode(): StabilizationMode {
+        val prevEffective = effectiveStabilizationMode()
+        preferredStabilizationMode = preferredStabilizationMode.next()
+        camPrefs.edit().putString("stabilization_mode", preferredStabilizationMode.name).apply()
+        val nextEffective = effectiveStabilizationMode()
+        val needsSessionRebuild =
+            (prevEffective == StabilizationMode.EIS) != (nextEffective == StabilizationMode.EIS)
+        handler?.post {
+            if (needsSessionRebuild) {
+                recreateSession()
+            } else {
+                updateRepeatingRequest()
+            }
+        }
+        listener.onStabilizationChanged(nextEffective)
+        return nextEffective
     }
 
     /**
@@ -386,15 +447,29 @@ class CinemaCameraController(
     fun currentConfig(): Config = config
     fun sensorOrientationDeg(): Int = sensorOrientation
 
+    private fun loadStabilizationCapabilities(cameraId: String) {
+        val chars = runCatching { cameraManager.getCameraCharacteristics(cameraId) }.getOrNull() ?: return
+        val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+        supportsOis = oisModes?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+        val vsModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+        supportsPreviewEis = android.os.Build.VERSION.SDK_INT >= 33 &&
+            vsModes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION) == true
+        supportsEis = supportsPreviewEis ||
+            (vsModes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true)
+    }
+
     private fun loadCharacteristicsFor(cameraId: String) {
         val chars = cameraManager.getCameraCharacteristics(cameraId)
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
         preferredNrMode = when {
+            nrModes != null && nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) ->
+                CaptureRequest.NOISE_REDUCTION_MODE_OFF
             nrModes != null && nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL) ->
                 CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
             else -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
         }
+        loadStabilizationCapabilities(cameraId)
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.let { evStepSize = it.toFloat() }
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.let { evRange = it }
         chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { isoRange = it }
@@ -452,6 +527,7 @@ class CinemaCameraController(
                 semiAutoExposureNs = lastAutoExposureNs.coerceIn(exposureRange.lower, maxSemiExp)
                 openCameraInternal(targetId)
                 listener.onFacingChanged(frontCameraActive)
+                listener.onStabilizationChanged(effectiveStabilizationMode())
                 listener.onLensesReady(lenses, activeLensIndex)
             } finally {
                 isSwitchingFacing = false
@@ -685,7 +761,43 @@ class CinemaCameraController(
             if (aeAfLocked) CaptureRequest.CONTROL_AF_MODE_AUTO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
         )
         builder.set(CaptureRequest.CONTROL_AE_LOCK, aeAfLocked)
-        builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+        when (effectiveStabilizationMode()) {
+            StabilizationMode.OIS -> {
+                builder.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                )
+                builder.set(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    if (supportsOis) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                )
+            }
+            StabilizationMode.OFF -> {
+                builder.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                )
+                builder.set(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                )
+            }
+            StabilizationMode.EIS -> {
+                val vsMode = when {
+                    supportsPreviewEis && android.os.Build.VERSION.SDK_INT >= 33 ->
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                    supportsEis -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                    else -> CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                }
+                builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, vsMode)
+                builder.set(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    if (supportsOis) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                )
+            }
+        }
 
         val lens = lenses.getOrNull(activeLensIndex)
         if (lens != null) {

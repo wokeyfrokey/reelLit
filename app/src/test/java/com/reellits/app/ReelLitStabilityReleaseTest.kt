@@ -175,4 +175,47 @@ class ReelLitStabilityReleaseTest {
         assertEquals(HslBand.entries.size, parsed.hslBands.size)
         assertEquals(AspectGate.FULL_16_9, parsed.aspectGate)
     }
+
+    @Test
+    fun stabilizationModeEffectiveMappingPreservesPreference() {
+        val m = com.reellits.app.camera.CinemaCameraController.StabilizationMode.OIS
+        assertEquals(
+            com.reellits.app.camera.CinemaCameraController.StabilizationMode.OFF,
+            m.next()
+        )
+        assertEquals(
+            com.reellits.app.camera.CinemaCameraController.StabilizationMode.EIS,
+            m.next().next()
+        )
+        assertEquals(
+            com.reellits.app.camera.CinemaCameraController.StabilizationMode.OIS,
+            m.next().next().next()
+        )
+        assertEquals(
+            com.reellits.app.camera.CinemaCameraController.StabilizationMode.OFF,
+            com.reellits.app.camera.CinemaCameraController.StabilizationMode.effectiveFor(
+                preferred = com.reellits.app.camera.CinemaCameraController.StabilizationMode.OIS,
+                supportsOis = false,
+                supportsEis = true
+            )
+        )
+        assertEquals(
+            com.reellits.app.camera.CinemaCameraController.StabilizationMode.OIS,
+            com.reellits.app.camera.CinemaCameraController.StabilizationMode.effectiveFor(
+                preferred = com.reellits.app.camera.CinemaCameraController.StabilizationMode.EIS,
+                supportsOis = true,
+                supportsEis = false
+            )
+        )
+    }
+
+    @Test
+    fun videoRecorderBitrateScalesWithResolutionAndFps() {
+        assertEquals(28_000_000, com.reellits.app.video.FilmVideoRecorder.computeBitrate(1920, 1080, 24))
+        assertEquals(28_000_000, com.reellits.app.video.FilmVideoRecorder.computeBitrate(1080, 1920, 30))
+        assertEquals(42_000_000, com.reellits.app.video.FilmVideoRecorder.computeBitrate(1920, 1080, 60))
+        assertEquals(70_000_000, com.reellits.app.video.FilmVideoRecorder.computeBitrate(3840, 2160, 24))
+        assertEquals(70_000_000, com.reellits.app.video.FilmVideoRecorder.computeBitrate(2160, 3840, 30))
+        assertEquals(100_000_000, com.reellits.app.video.FilmVideoRecorder.computeBitrate(3840, 2160, 60))
+    }
 }

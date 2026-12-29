@@ -85,7 +85,7 @@ class FilmVideoRecorder(context: Context) {
         pendingUri = videoUri
         pfd = fd
 
-        val bitrate = if (maxOf(width, height) >= 3840) 60_000_000 else 24_000_000
+        val bitrate = computeBitrate(width, height, fps)
         val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
@@ -430,5 +430,16 @@ class FilmVideoRecorder(context: Context) {
 
     companion object {
         private const val SAMPLE_RATE = 44_100
+
+        fun computeBitrate(width: Int, height: Int, fps: Int): Int {
+            val is4k = maxOf(width, height) >= 3840
+            val highFps = fps >= 48
+            return when {
+                is4k && highFps -> 100_000_000
+                is4k -> 70_000_000
+                highFps -> 42_000_000
+                else -> 28_000_000
+            }
+        }
     }
 }
