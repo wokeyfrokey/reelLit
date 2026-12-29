@@ -463,8 +463,6 @@ class CinemaCameraController(
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
         preferredNrMode = when {
-            nrModes != null && nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) ->
-                CaptureRequest.NOISE_REDUCTION_MODE_OFF
             nrModes != null && nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL) ->
                 CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL
             else -> CaptureRequest.NOISE_REDUCTION_MODE_OFF

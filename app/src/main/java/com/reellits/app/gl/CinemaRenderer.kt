@@ -1588,6 +1588,44 @@ vec3 sampleCamCA(vec2 p, vec2 caOff) {
     return vec3(sampleCam(p + caOff).r, sampleCam(p).g, sampleCam(p - caOff).b);
 }
 
+// Luma-preserving 8-tap bilateral YCbCr chroma-only denoise: strips high-ISO
+// blue/green/magenta Bayer confetti when Samsung HAL aborts TNR mid-pan while
+// leaving Rec.709 luminance sharpness 100% untouched.
+vec3 denoiseChromaPreGrade(vec3 centerCol, vec2 uv, vec2 caOff, vec2 baseTexel) {
+    const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+    float yC = dot(centerCol, LW);
+    vec2 cc = vec2(centerCol.b - yC, centerCol.r - yC);
+    vec2 cSum = cc;
+    float wSum = 1.0;
+
+    vec2 offs[8] = vec2[8](
+        vec2( 2.0,  2.0), vec2(-2.0,  2.0), vec2( 2.0, -2.0), vec2(-2.0, -2.0),
+        vec2( 3.5,  0.0), vec2(-3.5,  0.0), vec2( 0.0,  3.5), vec2( 0.0, -3.5)
+    );
+    for (int i = 0; i < 8; i++) {
+        vec3 s = sampleCamCA(uv + offs[i] * baseTexel, caOff);
+        float yS = dot(s, LW);
+        vec2 cs = vec2(s.b - yS, s.r - yS);
+        float dy = yS - yC;
+        float dc = length(cs - cc);
+        float wY = exp(-dy * dy * 500.0);
+        float wC = 1.0 - 0.65 * smoothstep(0.18, 0.40, dc);
+        float w = wY * wC;
+        cSum += cs * w;
+        wSum += w;
+    }
+
+    float amt = mix(0.88, 0.35, smoothstep(0.25, 0.80, yC));
+    vec2 finalC = mix(cc, cSum / wSum, amt);
+    float cb = finalC.x;
+    float cr = finalC.y;
+    return clamp(vec3(
+        yC + cr,
+        yC - 0.29725951 * cr - 0.10095078 * cb,
+        yC + cb
+    ), 0.0, 1.0);
+}
+
 vec3 rgbToHsv(vec3 c) {
     vec4 K = vec4(0.0, -1.0/3.0, 2.0/3.0, -1.0);
     vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
@@ -1864,6 +1902,10 @@ void main() {
             + sampleCamCA(uv + vec2(-soft.x, soft.y), caOff) * 0.07;
         col = mix(col, softSum, clamp(uLensSoftness * 0.85, 0.0, 0.85));
     }
+
+    // Stage 1b: Luma-preserving bilateral YCbCr chroma-only denoise.
+    vec2 baseTexel = uTexelSize / max(uContentScale, vec2(1e-3));
+    col = denoiseChromaPreGrade(col, uv, caOff, baseTexel);
 
     // 5-tap unsharp mask sharpen — luma-only: the 4-1-4-1-4 detail kernel sums
     // to 0 (zero average brightness shift) and a single scalar delta is added
